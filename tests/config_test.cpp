@@ -40,7 +40,7 @@ static void test_defaults() {
   check(is_default(parse("", p)) && p.empty(), "empty text gives defaults and no problems");
   check(is_default(parse("\n\n  \n", p)) && p.empty(), "blank lines give defaults");
   const Config d;
-  check(d.toggle_key == 0x23 && d.upscaler == UpscalerChoice::Auto && !d.flip_jitter_y && d.mip_bias_offset == -1.0f,
+  check(d.toggle_key == 0x79 /* F10 */ && d.upscaler == UpscalerChoice::Auto && !d.flip_jitter_y && d.mip_bias_offset == -1.0f,
         "default values are as documented");
 }
 
@@ -73,7 +73,8 @@ static void test_toggle_key() {
   std::vector<std::string> p;
   for (const char* bad : {"F13", "F0", "255", "0x0", "0x100", "-5", "Space", "", "%", "12x"}) {
     Config c = parse(std::string("toggle_key = ") + bad, p);
-    check(p.size() == 1 && c.toggle_key == 0x23, (std::string("bad toggle_key rejected: ") + bad).c_str());
+    check(p.size() == 1 && c.toggle_key == Config{}.toggle_key,
+          (std::string("bad toggle_key rejected: ") + bad).c_str());
   }
 }
 

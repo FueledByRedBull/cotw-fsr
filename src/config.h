@@ -13,7 +13,7 @@ enum class UpscalerChoice { Auto, Fsr3 };
 
 struct Config {
   UpscalerChoice upscaler = UpscalerChoice::Auto;  // upscaler = auto | fsr3
-  int toggle_key = VK_END;                         // toggle_key = End (a key name, or a virtual-key code like 0x23)
+  int toggle_key = VK_F10;                         // toggle_key = F10 (a key name, or a virtual-key code like 0x79)
   bool flip_jitter_y = false;                      // flip_jitter_y = false | true
   float mip_bias_offset = -1.0f;                   // mip_bias_offset = -1.0 (added to the game's negative bias)
 };
