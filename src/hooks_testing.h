@@ -3,11 +3,25 @@
 
 #include <d3d11.h>
 
+#include <string>
+
 namespace cotw::hooks::testing {
 
 // Treats `ps` as the game's TAA resolve shader (taa = true) or its FSR 1.0 EASU shader. The real ones are recognized
 // by bytecode hash, which a test shader cannot match.
 void register_shader(ID3D11PixelShader* ps, bool taa);
+
+// How long the FSR label stays once shown (3 s in the mod). Applies to the next show.
+void set_label_seconds(double seconds);
+
+// Makes a showing label due to hide at the next EASU pass, as if its time had run out.
+void hide_label_now();
+
+// The label text drawn at the last EASU pass, or empty when no label was drawn.
+const std::string& shown_label();
+
+// How often the log gets a frame-time line (10 s in the mod). 0: at the next TAA draw.
+void set_timing_seconds(double seconds);
 
 // A sampler the game creates with a negative mip bias carries, under this private-data GUID, a twin with the mod's
 // extra bias. PSSetSamplers binds the twin instead while the mod upscales.

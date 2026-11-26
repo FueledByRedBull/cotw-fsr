@@ -74,6 +74,7 @@ struct Upscaler::Impl {
   HANDLE fence_event = nullptr;
   UINT64 fence_value = 0;  // last value signalled by either device
   UINT64 queue_done = 0;   // last value signalled by the D3D12 queue
+  bool lost = false;       // a submitted list has no fence value: nothing more can be recorded safely
 
   // Two GPU timestamps per allocator around the FSR work, read once that allocator's list has finished.
   ComPtr<ID3D12QueryHeap> timestamps;
@@ -164,7 +165,11 @@ struct Upscaler::Impl {
     ID3D12CommandList* lists[] = {list.Get()};
     queue->ExecuteCommandLists(1, lists);
     hr = queue->Signal(fence12.Get(), ++fence_value);
-    if (FAILED(hr)) return fail(why, failed("ID3D12CommandQueue::Signal", hr));
+    if (FAILED(hr)) {
+      // The list may still run, with no fence value to wait for before its allocator is reused.
+      lost = true;
+      return fail(why, failed("ID3D12CommandQueue::Signal", hr));
+    }
     queue_done = fence_value;
     allocator_done[next_allocator] = fence_value;
     timed[next_allocator] = timestamp_hz != 0;
@@ -606,6 +611,7 @@ bool Upscaler::upscale(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* color
                        const UpscaleParams& p, std::string& why) {
   Impl& m = *impl_;
   if (!ctx || !color || !output) return m.fail(why, "upscale got a null context or view");
+  if (m.lost) return m.fail(why, "the D3D12 queue stopped signalling its fence");
   if (!m.ensure_render_size(p.render_width, p.render_height, why) ||
       !m.ensure_display_size(p.display_width, p.display_height, why))
     return false;

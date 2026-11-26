@@ -22,6 +22,18 @@ int wmain(int argc, wchar_t** argv) {
   std::wstring log = dll.substr(0, dll.find_last_of(L"\\/") + 1) + L"cotw-fsr.log";
   DeleteFileW(log.c_str());
 
+  DWORD ignored = 0;
+  const DWORD info_size = GetFileVersionInfoSizeW(dll.c_str(), &ignored);
+  if (info_size == 0) return fail("the mod DLL has no version resource");
+  std::string info(info_size, '\0');
+  if (!GetFileVersionInfoW(dll.c_str(), 0, info_size, info.data())) return fail("the version resource does not read");
+  wchar_t* product = nullptr;
+  UINT product_len = 0;
+  if (!VerQueryValueW(info.data(), L"\\StringFileInfo\\040904B0\\ProductVersion", reinterpret_cast<void**>(&product),
+                      &product_len) ||
+      std::wstring(product) != L"" COTW_FSR_VERSION)
+    return fail("the DLL's product version is not the project version");
+
   HMODULE mod = LoadLibraryW(dll.c_str());
   if (!mod) return fail("the mod DLL does not load");
   wchar_t loaded[MAX_PATH];
@@ -52,6 +64,8 @@ int wmain(int argc, wchar_t** argv) {
   std::stringstream text;
   text << in.rdbuf();
   if (text.str().find("D3D11CreateDevice driver 5") == std::string::npos) return fail("the call was not logged");
+  if (text.str().find("COTW FSR " COTW_FSR_VERSION ", settings: upscaler ") == std::string::npos)
+    return fail("the version and settings line was not logged");
   std::printf("ok: device at feature level 0x%x through %ls\n", level, loaded);
   return 0;
 }

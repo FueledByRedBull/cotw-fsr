@@ -1,0 +1,62 @@
+[size=5][b]COTW FSR: AMD FSR 4.1 / FSR 3.1 upscaling[/b][/size]
+
+theHunter: Call of the Wild upscales with FSR 1.0, which scales each finished frame up on its own. This mod swaps in AMD FSR 4.1 or FSR 3.1 at the same spot in the game's frame. Those are AMD's temporal upscalers: they build the picture from several frames, using the game's motion vectors and depth. You keep the game's FSR levels, its sharpness slider, its effects and a full-resolution HUD.
+
+[b]What you get[/b]
+[list]
+[*]AMD FSR 4.1 on Radeon cards that run it, and AMD FSR 3.1 on everything else, including NVIDIA GeForce cards.
+[*]The right field of view through scopes and binoculars: the mod reads it from the game every frame.
+[*]F10 switches between the mod and the game's own FSR 1.0, so you can compare on the spot.
+[*]A small label in the top-right corner shows for 3 seconds which upscaler is running.
+[*]If it can't run (TAA is off, no DirectX 12, or a game update changed the shaders it looks for), the mod steps aside and the game runs as normal. cotw-fsr.log says why.
+[/list]
+
+[b]Requirements[/b]
+[list]
+[*]Windows 10 or 11, 64-bit. Tested with the Steam version of the game.
+[*]A graphics card with DirectX 12.
+[*]In the game's graphics settings: Anti-aliasing set to TAA, and an FSR level (Ultra Quality, Quality, Balanced or Performance).
+[/list]
+
+[b]Installation[/b]
+[list=1]
+[*]Open the game folder. On Steam: right-click the game > Manage > Browse local files.
+[*]Copy these four files from the zip next to theHunterCotW_F.exe:
+[code]d3d11.dll
+amd_fidelityfx_loader_dx12.dll
+amd_fidelityfx_upscaler_dx12.dll
+cotw-fsr.ini[/code]
+[*]Start the game, set Anti-aliasing to TAA and pick an FSR level.
+[*]Look for the label in the top-right corner, for example "FSR 3.1.6".
+[/list]
+To uninstall, delete the four files and cotw-fsr.log. Nothing else in the game is touched.
+
+[b]Settings[/b] (cotw-fsr.ini, restart the game after a change)
+[list]
+[*][b]upscaler = auto[/b]: picks the newest upscaler your card runs. [b]fsr3[/b] forces FSR 3.1.
+[*][b]toggle_key = F10[/b]: the on/off key. On a 60% keyboard without F-keys, F10 is usually Fn + 0, or set another key such as End.
+[*][b]flip_jitter_y = false[/b]: set to true only if the picture wobbles while you stand still.
+[*][b]mip_bias_offset = -1.0[/b]: sharper textures while the mod upscales, from -2.0 to 0.0.
+[/list]
+
+[b]Performance[/b]
+FSR 3.1 and 4.1 cost more GPU time than FSR 1.0. Measured with the mod's own log:
+[list]
+[*]Radeon RX 7800 XT, 2560x1440: FSR 3.1 takes 0.6 ms a frame, FSR 4.1 1.6 ms.
+[*]GeForce GTX 1650 Ti laptop, 1920x1080: FSR 3.1 takes 1.9 to 2.6 ms a frame.
+[/list]
+Passing the picture to FSR and back adds about 0.3 ms on the Radeon and about 1 ms on the GeForce.
+On a Radeon RX 7000 card, set upscaler = fsr3 if you care most about frame rate: FSR 4.1 is much slower there. On a slower card, try the next FSR level down in the game's menu and compare with F10.
+
+[b]Known issues[/b]
+[list]
+[*]ReShade installed as d3d11.dll would overwrite this mod's d3d11.dll. Using both together has not been tested.
+[*]A game update that changes the game's shaders makes the mod step aside until it is updated. The log will say so.
+[*]Native AA and resolutions the game's FSR menu does not offer are not supported. There is no frame generation.
+[/list]
+
+[b]Problems?[/b]
+Post in the comments with your graphics card and the contents of cotw-fsr.log from the game folder.
+
+[b]Credits and licence[/b]
+The mod's code is under the MIT licence. The two AMD DLLs are AMD's FidelityFX SDK files, unmodified, under AMD's licence (AMD-FSR-LICENSE.txt in the download). This mod is not affiliated with or endorsed by AMD or Expansive Worlds. AMD FSR is a trademark of Advanced Micro Devices, Inc.

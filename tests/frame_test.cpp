@@ -269,8 +269,9 @@ bool taa_target_is(Gpu& g, const float rgb[3], const char* name) {
 // The FSR label's corner of the display target: top right, well inside this rectangle at 640x360.
 bool in_label_corner(UINT x, UINT y) { return x >= kDisplayW / 2 && y < kDisplayH / 4; }
 
-// Every pixel of the display target outside the label corner is within `tolerance` of `rgba` (8-bit, RGB only).
-bool display_is(Gpu& g, const unsigned char rgba[4], int tolerance, const char* name) {
+// Every pixel of the display target is within `tolerance` of `rgba` (8-bit, RGB only), except the label corner on a
+// frame where the label is due.
+bool display_is(Gpu& g, const unsigned char rgba[4], int tolerance, const char* name, bool label_due) {
   g.ctx->CopyResource(g.display_readback.Get(), g.display.Get());
   D3D11_MAPPED_SUBRESOURCE m{};
   if (FAILED(g.ctx->Map(g.display_readback.Get(), 0, D3D11_MAP_READ, 0, &m))) return false;
@@ -278,7 +279,7 @@ bool display_is(Gpu& g, const unsigned char rgba[4], int tolerance, const char* 
   for (UINT y = 0; y < kDisplayH; ++y) {
     const auto* row = static_cast<const unsigned char*>(m.pData) + y * m.RowPitch;
     for (UINT x = 0; x < kDisplayW; ++x)
-      if (!in_label_corner(x, y))
+      if (!label_due || !in_label_corner(x, y))
         for (int i = 0; i < 3; ++i) worst = std::max(worst, std::abs(row[x * 4 + i] - rgba[i]));
   }
   const auto* p = static_cast<const unsigned char*>(m.pData);
@@ -373,6 +374,10 @@ int main() {
     return fail("shader creation through the hooked device");
   cotw::hooks::testing::register_shader(g.ps_taa.Get(), true);
   cotw::hooks::testing::register_shader(g.ps_easu.Get(), false);
+  // The label and the frame-time line wait for the test, not the clock.
+  cotw::hooks::testing::set_label_seconds(3600.0);
+  cotw::hooks::testing::set_timing_seconds(3600.0);
+  const std::string& label = cotw::hooks::testing::shown_label();
   if (!make_textures(g)) return fail("cannot make the game-like textures");
 
   // Samplers: the game's bias comes back unchanged; a negative one carries a twin with the extra -1.
@@ -401,15 +406,25 @@ int main() {
   // 1. The first frame runs both of the game's shaders.
   if (!frame(1, true)) return fail("frame 1: Map on the hooked context");
   if (!taa_target_is(g, kA, "A")) return fail_or_skip("frame 1: the TAA shader did not run");
-  if (!display_is(g, kB, 1, "B")) return fail_or_skip("frame 1: the EASU shader did not run");
-  if (label_shown(g)) return fail("frame 1: the FSR label showed before the mod upscaled");
+  if (!display_is(g, kB, 1, "B", false)) return fail_or_skip("frame 1: the EASU shader did not run");
+  if (label_shown(g) || !label.empty()) return fail("frame 1: the FSR label showed before the mod upscaled");
 
   // 2. After a frame with EASU, TAA becomes a copy of t0 and FSR replaces EASU.
   if (!frame(2, true)) return fail("frame 2: Map on the hooked context");
   if (!taa_target_is(g, c_rgb, "C")) return fail_or_skip("frame 2: the TAA draw was not replaced by a copy of t0");
-  if (!display_is(g, kD, kFsrTolerance, "D")) return fail_or_skip("frame 2: FSR did not replace EASU");
-  if (read_log().find("upscales") == std::string::npos) return fail("frame 2: no \"upscales\" line in the log");
+  if (!display_is(g, kD, kFsrTolerance, "D", true)) return fail_or_skip("frame 2: FSR did not replace EASU");
+  const std::string log2 = read_log();
+  const size_t upscales = log2.find(" upscales ");
+  if (upscales == std::string::npos) return fail("frame 2: no \"upscales\" line in the log");
+  // The line is "<time> <version> upscales ..."; the time has no spaces.
+  const size_t line_start = log2.rfind('\n', upscales) + 1;
+  const size_t name_start = log2.find(' ', line_start) + 1;
+  const std::string version = log2.substr(name_start, upscales - name_start);
   if (!label_shown(g)) return fail("frame 2: no FSR label after the first upscale");
+  if (label != version) {
+    std::fprintf(stderr, "  label \"%s\", upscaler \"%s\"\n", label.c_str(), version.c_str());
+    return fail("frame 2: the label does not name the upscaler");
+  }
 
   // 3. While the mod upscales, PSSetSamplers binds the twin.
   if (bind_sampler(g.ctx.Get(), scene_sampler.Get()) != twin)
@@ -426,11 +441,13 @@ int main() {
   // 5. EASU comes back: frame 5 runs both shaders, frame 6 upscales again.
   if (!frame(5, true)) return fail("frame 5: Map on the hooked context");
   if (!taa_target_is(g, kA, "A")) return fail("frame 5: the TAA shader did not run");
-  if (!display_is(g, kB, 1, "B")) return fail("frame 5: the EASU shader did not run");
+  if (!display_is(g, kB, 1, "B", true)) return fail("frame 5: the EASU shader did not run");
   if (!label_shown(g)) return fail("frame 5: the FSR label was not drawn after the game's own EASU pass");
+  if (label != "FSR 1.0 (game)") return fail("frame 5: the label does not name the game's FSR 1.0 for its own pass");
   if (!frame(6, true)) return fail("frame 6: Map on the hooked context");
   if (!taa_target_is(g, c_rgb, "C")) return fail("frame 6: the TAA draw was not replaced by a copy of t0");
-  if (!display_is(g, kD, kFsrTolerance, "D")) return fail("frame 6: FSR did not replace EASU");
+  if (!display_is(g, kD, kFsrTolerance, "D", true)) return fail("frame 6: FSR did not replace EASU");
+  if (label != version) return fail("frame 6: the label does not name the upscaler again");
 
   // 6. A second device installed later, which never binds the game's shaders, does not take over.
   ComPtr<ID3D11Device> other;
@@ -439,11 +456,32 @@ int main() {
                            nullptr, &other_ctx)))
     return fail("a second hardware device");
   cotw::hooks::install(other.Get(), other_ctx.Get());
+  // Frame 7's TAA draw files frame 6 and writes the frame-time line for frames 1 to 6.
+  cotw::hooks::testing::set_timing_seconds(0.0);
   if (!frame(7, true)) return fail("frame 7: Map on the hooked context");
   if (!taa_target_is(g, c_rgb, "C")) return fail("frame 7: after a second device, the TAA draw was not a copy");
-  if (!display_is(g, kD, kFsrTolerance, "D")) return fail("frame 7: after a second device, FSR did not run");
+  if (!display_is(g, kD, kFsrTolerance, "D", true)) return fail("frame 7: after a second device, FSR did not run");
 
-  std::printf("ok: TAA copy and FSR from frame 2, FSR label from the first upscale, real TAA after a frame without "
-              "EASU, sampler twin -1.58 bound only while upscaling, a second device does not take over\n");
+  // 7. The frame-time line files each frame by what drew it: frames 1 and 5 the game's FSR 1.0, frames 3 and 4 no
+  //    FSR, frame 6 the mod (frame 2's interval holds FSR's start-up and may be over the 250 ms cut).
+  const std::string log7 = read_log();
+  const size_t timing = log7.find("last ");
+  if (timing == std::string::npos) return fail("frame 7: no frame-time line in the log");
+  const std::string line = log7.substr(timing, log7.find('\n', timing) - timing);
+  if (line.find(" " + version + " ") == std::string::npos || line.find("the game's FSR 1.0 ") == std::string::npos ||
+      line.find("no FSR (native) ") == std::string::npos || line.find("2 frames)") == std::string::npos) {
+    std::fprintf(stderr, "  %s\n", line.c_str());
+    return fail("frame 7: the frame-time line does not file the mod's, the game's and native frames");
+  }
+
+  // 8. Once its time is up, the label is gone and the whole picture is FSR's again.
+  cotw::hooks::testing::hide_label_now();
+  if (!frame(8, true)) return fail("frame 8: Map on the hooked context");
+  if (!display_is(g, kD, kFsrTolerance, "D", false)) return fail("frame 8: the label stayed after its time");
+  if (!label.empty()) return fail("frame 8: a label was drawn after its time");
+
+  std::printf("ok: TAA copy and FSR from frame 2, FSR label naming what drew each frame until its time is up, real "
+              "TAA after a frame without EASU, frame times filed by mode, sampler twin -1.58 bound only while "
+              "upscaling, a second device does not take over\n");
   return 0;
 }

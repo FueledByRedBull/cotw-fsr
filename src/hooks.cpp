@@ -58,8 +58,10 @@ constexpr UINT kCb1Bytes = 48;          // TAA cb1: 3 x float4
 constexpr UINT kViewProjOffset = 464;   // Globals[29..32]
 constexpr UINT kViewProjBytes = 64;
 constexpr int kGlobalsWatches = 4;      // VS cb0 buffers remembered, in case the game rotates them
-constexpr double kTimingSeconds = 10.0; // how often the log gets a frame-time line
-constexpr double kLabelSeconds = 3.0;   // how long the FSR label stays after the first upscale or the toggle key
+
+// Changed only by tests (hooks_testing.h), so they do not depend on the clock.
+double g_timing_seconds = 10.0;  // how often the log gets a frame-time line
+double g_label_seconds = 3.0;    // how long the FSR label stays after the first upscale, the toggle key or a stand-down
 
 struct DeviceTable {
   void** vtbl;
@@ -221,6 +223,7 @@ struct State {
   Label label;
   LONGLONG label_until = 0;   // QPC time the label hides; 0 when hidden
   bool label_failed = false;
+  std::string label_shown;  // the text drawn at the last EASU pass; empty when none was
   int failures = 0;
   bool failure_logged = false;
   bool frame_skip_logged = false;
@@ -248,7 +251,7 @@ void show_label() {
   LARGE_INTEGER now{}, freq{};
   QueryPerformanceCounter(&now);
   QueryPerformanceFrequency(&freq);
-  g_s.label_until = now.QuadPart + static_cast<LONGLONG>(kLabelSeconds * static_cast<double>(freq.QuadPart));
+  g_s.label_until = now.QuadPart + static_cast<LONGLONG>(g_label_seconds * static_cast<double>(freq.QuadPart));
 }
 
 void stand_down(const char* why) {
@@ -334,7 +337,7 @@ void note_frame(bool easu_followed) {
   g_s.times.add_frame(mode, static_cast<double>(now.QuadPart - g_s.last_taa) * ms_per_tick);
   g_s.last_taa = now.QuadPart;
   const double seconds = static_cast<double>(now.QuadPart - g_s.timing_start) * ms_per_tick / 1000.0;
-  if (seconds < kTimingSeconds) return;
+  if (seconds < g_timing_seconds) return;
   std::string name;
   if (g_s.upscaler) {
     const Upscaler::GpuTime gpu = g_s.upscaler->take_gpu_time();
@@ -509,15 +512,15 @@ bool easu_draw(ID3D11DeviceContext* ctx) {
   return true;
 }
 
-std::string label_text() {
+// Names what drew this frame's EASU pass: the mod (`upscaled`, so the upscaler exists and has its name) or the game.
+std::string label_text(bool upscaled) {
   if (g_s.stood_down) return "FSR 1.0 (game) - mod stopped, see cotw-fsr.log";
-  if (!g_enabled.load()) return "FSR 1.0 (game)";
-  if (g_s.upscaler && !g_s.upscaler->version_name().empty()) return g_s.upscaler->version_name();
-  return "FSR (mod)";
+  if (!upscaled) return "FSR 1.0 (game)";
+  return g_s.upscaler->version_name();
 }
 
 // After the EASU pass, whether the mod or the game drew it, while the label is due. A failure only turns the label off.
-void draw_label(ID3D11DeviceContext* ctx) {
+void draw_label(ID3D11DeviceContext* ctx, bool upscaled) {
   if (!g_s.label_until || g_s.label_failed) return;
   LARGE_INTEGER now{};
   QueryPerformanceCounter(&now);
@@ -528,14 +531,15 @@ void draw_label(ID3D11DeviceContext* ctx) {
   ComPtr<ID3D11RenderTargetView> rtv;
   ctx->OMGetRenderTargets(1, rtv.GetAddressOf(), nullptr);
   const ComPtr<ID3D11Texture2D> target = rtv ? texture_of(rtv.Get()) : nullptr;
-  if (!target) return;
-  std::string why;
+  const std::string text = label_text(upscaled);
+  std::string why = "the FSR 1.0 pass has no 2D render target";
   bool ok = false;
   try {
-    ok = g_s.label.draw(ctx, target.Get(), label_text(), why);
+    if (target) ok = g_s.label.draw(ctx, target.Get(), text, why);
   } catch (const std::exception& e) {
     why = e.what();
   }
+  if (ok) g_s.label_shown = text;
   if (!ok) {
     g_s.label_failed = true;
     log::write("the on-screen FSR label is off: %s", why.c_str());
@@ -649,8 +653,10 @@ void STDMETHODCALLTYPE draw(ID3D11DeviceContext* c, UINT vertices, UINT first) {
       }
     }
     if (g_s.bound == Kind::Easu) {
+      g_s.label_shown.clear();
       QueryPerformanceCounter(&t0);
-      if (guarded(easu_draw, c)) {
+      const bool upscaled = guarded(easu_draw, c);
+      if (upscaled) {
         QueryPerformanceCounter(&t1);
         LARGE_INTEGER freq{};
         QueryPerformanceFrequency(&freq);
@@ -660,7 +666,7 @@ void STDMETHODCALLTYPE draw(ID3D11DeviceContext* c, UINT vertices, UINT first) {
         context_table(c).draw(c, vertices, first);
       }
       g_s.taa_cpu = 0;
-      draw_label(c);
+      draw_label(c, upscaled);
       return;
     }
   }
@@ -798,7 +804,8 @@ void install(ID3D11Device* device, ID3D11DeviceContext* context) {
       std::vector<std::string> problems;
       g_cfg = load_config(problems);
       for (const std::string& p : problems) log::write("cotw-fsr.ini: %s", p.c_str());
-      log::write("settings: upscaler %s, toggle key 0x%x, flip_jitter_y %s, mip_bias_offset %.2f",
+      log::write("COTW FSR " COTW_FSR_VERSION
+                 ", settings: upscaler %s, toggle key 0x%x, flip_jitter_y %s, mip_bias_offset %.2f",
                  g_cfg.upscaler == UpscalerChoice::Fsr3 ? "fsr3" : "auto", g_cfg.toggle_key,
                  g_cfg.flip_jitter_y ? "true" : "false", g_cfg.mip_bias_offset);
     }
@@ -823,6 +830,16 @@ void install(ID3D11Device* device, ID3D11DeviceContext* context) {
 namespace testing {
 
 void register_shader(ID3D11PixelShader* ps, bool taa) { remember_kind(ps, taa ? Kind::Taa : Kind::Easu); }
+
+void set_label_seconds(double seconds) { g_label_seconds = seconds; }
+
+void hide_label_now() {
+  if (g_s.label_until) g_s.label_until = 1;
+}
+
+const std::string& shown_label() { return g_s.label_shown; }
+
+void set_timing_seconds(double seconds) { g_timing_seconds = seconds; }
 
 }  // namespace testing
 

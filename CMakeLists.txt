@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(cotw_fsr LANGUAGES CXX)
+project(cotw_fsr VERSION 1.0.0 LANGUAGES CXX RC)
 
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "The game is 64-bit: configure with -A x64.")
@@ -38,9 +38,11 @@ target_link_libraries(cotw_upscaler PUBLIC cotw_core d3d11 d3d12 dxgi dxguid)
 # The function-table hooks, linked into the mod and into frame_test.
 add_library(cotw_hooks STATIC src/hooks.cpp src/label.cpp)
 target_link_libraries(cotw_hooks PUBLIC cotw_upscaler gdi32)
+target_compile_definitions(cotw_hooks PRIVATE COTW_FSR_VERSION="${PROJECT_VERSION}")
 
 # The mod: a d3d11.dll the game loads from its own folder instead of the system one.
-add_library(cotw_fsr SHARED src/proxy.cpp src/d3d11.def)
+configure_file(src/version.rc.in ${GEN}/version.rc @ONLY)
+add_library(cotw_fsr SHARED src/proxy.cpp src/d3d11.def ${GEN}/version.rc)
 set_target_properties(cotw_fsr PROPERTIES OUTPUT_NAME d3d11)
 target_link_libraries(cotw_fsr PRIVATE cotw_hooks)
 add_custom_command(TARGET cotw_fsr POST_BUILD
@@ -52,10 +54,20 @@ add_custom_command(TARGET cotw_fsr POST_BUILD
 install(TARGETS cotw_fsr RUNTIME DESTINATION .)
 install(FILES ${AMD_FSR_DLLS} cotw-fsr.ini packaging/INSTALL.txt DESTINATION .)
 install(FILES ${AMD_FSR}/license.md DESTINATION . RENAME AMD-FSR-LICENSE.txt)
+install(FILES LICENSE DESTINATION . RENAME LICENSE.txt)
+
+# The release zip, with the player's files at its root: cpack -C Release --config build/CPackConfig.cmake
+set(CPACK_GENERATOR ZIP)
+set(CPACK_PACKAGE_FILE_NAME "COTW-FSR-${PROJECT_VERSION}")
+set(CPACK_INCLUDE_TOPLEVEL_DIRECTORY OFF)
+set(CPACK_PACKAGE_DIRECTORY ${CMAKE_BINARY_DIR}/package)
+include(CPack)
 
 enable_testing()
 
 add_executable(proxy_test tests/proxy_test.cpp)
+target_link_libraries(proxy_test PRIVATE version)
+target_compile_definitions(proxy_test PRIVATE COTW_FSR_VERSION="${PROJECT_VERSION}")
 add_dependencies(proxy_test cotw_fsr)
 add_test(NAME proxy_test COMMAND proxy_test $<TARGET_FILE:cotw_fsr>)
 

@@ -58,21 +58,28 @@ The hooks follow the first device made through the proxy. Overlays such as Steam
 AMD's FSR SDK (FSR SDK 2.4.0, 2026-10-28) runs only on DirectX 12 and Vulkan. The mod creates a D3D12 device on the same graphics card as the game and shares textures and a fence between the two devices. Each frame it copies the game's colour, depth and motion vectors into the shared textures, runs the upscaler on D3D12, and copies the result back in place of the game's output.
 
 - Alternatives: FSR 2.2, which still had a DirectX 11 backend (older, no FSR 4 path); porting the FSR 3.1 shaders to DirectX 11 (much more work, and no FSR 4).
+- Measured cost of the hand-over (the copies and the fence waits between the devices): about 0.3 ms a frame on an RX 7800 XT, 0.8 to 1.3 ms on a GTX 1650 Ti laptop. Running FSR 3.1 inside D3D11 to save that was weighed on 2026-11-27 and not taken: a large port for about 1 ms on slow cards.
 
 ## Upscaler version from AMD's loader
 
 The AMD FSR API picks the newest upscaler the card supports: FSR 4.1 on RX 7000 and RX 9000 (and RX 6000 per the 2.4.0 release notes, which the FSR 4 doc does not yet list), FSR 3.1 otherwise. The ini can force FSR 3.1 by choosing that version from the loader's list. API details are in `docs/fsr-api.md`.
 
-Open: AMD's naming guidelines (gpuopen.com/amd-fsr-naming-guidelines) are to be read before the mod is given a public name with "FSR" in it.
+AMD's naming guidelines (gpuopen.com/amd-fsr-naming-guidelines, read 2026-11-27) are recommendations for games and say nothing about mod names. They ask that "AMD FSR" be named plainly, so the public pages say "AMD FSR 4.1 / FSR 3.1" and that the mod is not affiliated with AMD.
 
 Measured on an RX 7800 XT at 1715x964 to 2560x1440: FSR 4.1.2 takes 1.6 ms of GPU time a frame, FSR 3.1.6 0.6 ms, so FSR 3.1 is the better pick on RX 7000 cards when frame rate matters. The install notes say so; `auto` stays the default.
 
 ## On-screen label
 
-For 3 seconds after the first upscale, after each toggle and after a stand-down, the mod copies a small text label (the FSR version, or "FSR 1.0 (game)") into the top-right corner of the EASU output. The text is drawn once with GDI (part of Windows) into a texture, and each frame is one `CopySubresourceRegion`. The game's HUD draws later, so it stays on top, and the label hides on its own so it stays out of screenshots.
+For 3 seconds after the first upscale, after each toggle and after a stand-down, the mod copies a small text label (the FSR version, or "FSR 1.0 (game)") into the top-right corner of the EASU output. The text is drawn once with GDI (part of Windows) into a texture, and each frame is one `CopySubresourceRegion`. The game's HUD draws later, so it stays on top, and the label hides on its own so it stays out of screenshots. The game's RCAS also sharpens the label a little, which only shows as faint edges on its text. The text names what drew that frame's FSR 1.0 pass, the mod or the game, so a frame the mod could not upscale reads "FSR 1.0 (game)".
 
 - Alternatives: hooking `Present` and drawing there (one more hook, and the label would cover the HUD); a bitmap font and a pixel shader (more code for the same result).
 
 ## Build
 
 C++20, MSVC from Visual Studio Build Tools 2022, CMake with the Visual Studio generator, static runtime so the DLL needs no redistributable. Tests are small programs run by CTest; no test framework.
+
+## Release
+
+The version is set once, in `project()`, and goes into the DLL's version resource and the log's first line. The release zip is made by CPack (part of CMake) from the install rules, with the player's files at its root: the four files to copy into the game folder, INSTALL.txt and both licences. The mod's code is under MIT; AMD's licence requires its notice to ship with the DLLs, so the download carries it as AMD-FSR-LICENSE.txt.
+
+- Alternatives: a PowerShell `Compress-Archive` script (one more script to keep in step with the install rules); a top-level folder inside the zip (players then copy one folder too deep).
