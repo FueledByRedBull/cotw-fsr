@@ -21,6 +21,7 @@ Open cotw-fsr.ini, set flip_jitter_y = true, save, and restart the game.
 
 SETTINGS (cotw-fsr.ini)
   upscaler = auto        auto picks FSR 4.1 on cards that run it, FSR 3.1 on the rest; fsr3 forces FSR 3.1
+                         On a Radeon RX 7000 card or older, fsr3 is much faster: FSR 4 runs slowly there.
   toggle_key = F10       the on/off key
   flip_jitter_y = false  see above
   mip_bias_offset = -1.0 sharper textures at the lower render resolution; 0.0 leaves the game's value
