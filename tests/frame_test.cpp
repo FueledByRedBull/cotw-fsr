@@ -266,7 +266,10 @@ bool taa_target_is(Gpu& g, const float rgb[3], const char* name) {
   return ok;
 }
 
-// Every pixel of the display target is within `tolerance` of `rgba` (8-bit, RGB only).
+// The FSR label's corner of the display target: top right, well inside this rectangle at 640x360.
+bool in_label_corner(UINT x, UINT y) { return x >= kDisplayW / 2 && y < kDisplayH / 4; }
+
+// Every pixel of the display target outside the label corner is within `tolerance` of `rgba` (8-bit, RGB only).
 bool display_is(Gpu& g, const unsigned char rgba[4], int tolerance, const char* name) {
   g.ctx->CopyResource(g.display_readback.Get(), g.display.Get());
   D3D11_MAPPED_SUBRESOURCE m{};
@@ -275,7 +278,8 @@ bool display_is(Gpu& g, const unsigned char rgba[4], int tolerance, const char* 
   for (UINT y = 0; y < kDisplayH; ++y) {
     const auto* row = static_cast<const unsigned char*>(m.pData) + y * m.RowPitch;
     for (UINT x = 0; x < kDisplayW; ++x)
-      for (int i = 0; i < 3; ++i) worst = std::max(worst, std::abs(row[x * 4 + i] - rgba[i]));
+      if (!in_label_corner(x, y))
+        for (int i = 0; i < 3; ++i) worst = std::max(worst, std::abs(row[x * 4 + i] - rgba[i]));
   }
   const auto* p = static_cast<const unsigned char*>(m.pData);
   if (worst > tolerance)
@@ -283,6 +287,26 @@ bool display_is(Gpu& g, const unsigned char rgba[4], int tolerance, const char* 
                  rgba[1], rgba[2], p[0], p[1], p[2], worst);
   g.ctx->Unmap(g.display_readback.Get(), 0);
   return worst <= tolerance;
+}
+
+// The label corner holds the label: dark box pixels (24, 24, 24) and near-white text pixels, neither of which the
+// test's colours B and D come close to.
+bool label_shown(Gpu& g) {
+  g.ctx->CopyResource(g.display_readback.Get(), g.display.Get());
+  D3D11_MAPPED_SUBRESOURCE m{};
+  if (FAILED(g.ctx->Map(g.display_readback.Get(), 0, D3D11_MAP_READ, 0, &m))) return false;
+  int box = 0, text = 0;
+  for (UINT y = 0; y < kDisplayH; ++y) {
+    const auto* row = static_cast<const unsigned char*>(m.pData) + y * m.RowPitch;
+    for (UINT x = 0; x < kDisplayW; ++x) {
+      if (!in_label_corner(x, y)) continue;
+      const unsigned char* p = row + x * 4;
+      if (p[0] == 24 && p[1] == 24 && p[2] == 24) ++box;
+      if (p[0] > 200 && p[1] > 200 && p[2] > 200) ++text;
+    }
+  }
+  g.ctx->Unmap(g.display_readback.Get(), 0);
+  return box > 200 && text > 20;
 }
 
 D3D11_SAMPLER_DESC sampler_desc(float bias) {
@@ -378,12 +402,14 @@ int main() {
   if (!frame(1, true)) return fail("frame 1: Map on the hooked context");
   if (!taa_target_is(g, kA, "A")) return fail_or_skip("frame 1: the TAA shader did not run");
   if (!display_is(g, kB, 1, "B")) return fail_or_skip("frame 1: the EASU shader did not run");
+  if (label_shown(g)) return fail("frame 1: the FSR label showed before the mod upscaled");
 
   // 2. After a frame with EASU, TAA becomes a copy of t0 and FSR replaces EASU.
   if (!frame(2, true)) return fail("frame 2: Map on the hooked context");
   if (!taa_target_is(g, c_rgb, "C")) return fail_or_skip("frame 2: the TAA draw was not replaced by a copy of t0");
   if (!display_is(g, kD, kFsrTolerance, "D")) return fail_or_skip("frame 2: FSR did not replace EASU");
   if (read_log().find("upscales") == std::string::npos) return fail("frame 2: no \"upscales\" line in the log");
+  if (!label_shown(g)) return fail("frame 2: no FSR label after the first upscale");
 
   // 3. While the mod upscales, PSSetSamplers binds the twin.
   if (bind_sampler(g.ctx.Get(), scene_sampler.Get()) != twin)
@@ -401,6 +427,7 @@ int main() {
   if (!frame(5, true)) return fail("frame 5: Map on the hooked context");
   if (!taa_target_is(g, kA, "A")) return fail("frame 5: the TAA shader did not run");
   if (!display_is(g, kB, 1, "B")) return fail("frame 5: the EASU shader did not run");
+  if (!label_shown(g)) return fail("frame 5: the FSR label was not drawn after the game's own EASU pass");
   if (!frame(6, true)) return fail("frame 6: Map on the hooked context");
   if (!taa_target_is(g, c_rgb, "C")) return fail("frame 6: the TAA draw was not replaced by a copy of t0");
   if (!display_is(g, kD, kFsrTolerance, "D")) return fail("frame 6: FSR did not replace EASU");
@@ -416,7 +443,7 @@ int main() {
   if (!taa_target_is(g, c_rgb, "C")) return fail("frame 7: after a second device, the TAA draw was not a copy");
   if (!display_is(g, kD, kFsrTolerance, "D")) return fail("frame 7: after a second device, FSR did not run");
 
-  std::printf("ok: TAA copy and FSR from frame 2, real TAA after a frame without EASU, sampler twin -1.58 bound only "
-              "while upscaling, a second device does not take over\n");
+  std::printf("ok: TAA copy and FSR from frame 2, FSR label from the first upscale, real TAA after a frame without "
+              "EASU, sampler twin -1.58 bound only while upscaling, a second device does not take over\n");
   return 0;
 }

@@ -36,8 +36,8 @@ target_include_directories(cotw_upscaler PUBLIC src ${GEN} ${AMD_FSR}/api/includ
 target_link_libraries(cotw_upscaler PUBLIC cotw_core d3d11 d3d12 dxgi dxguid)
 
 # The function-table hooks, linked into the mod and into frame_test.
-add_library(cotw_hooks STATIC src/hooks.cpp)
-target_link_libraries(cotw_hooks PUBLIC cotw_upscaler)
+add_library(cotw_hooks STATIC src/hooks.cpp src/label.cpp)
+target_link_libraries(cotw_hooks PUBLIC cotw_upscaler gdi32)
 
 # The mod: a d3d11.dll the game loads from its own folder instead of the system one.
 add_library(cotw_fsr SHARED src/proxy.cpp src/d3d11.def)

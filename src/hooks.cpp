@@ -21,6 +21,7 @@
 #include "config.h"
 #include "frame_math.h"
 #include "hooks_testing.h"
+#include "label.h"
 #include "log.h"
 #include "timing.h"
 #include "upscaler.h"
@@ -58,6 +59,7 @@ constexpr UINT kViewProjOffset = 464;   // Globals[29..32]
 constexpr UINT kViewProjBytes = 64;
 constexpr int kGlobalsWatches = 4;      // VS cb0 buffers remembered, in case the game rotates them
 constexpr double kTimingSeconds = 10.0; // how often the log gets a frame-time line
+constexpr double kLabelSeconds = 3.0;   // how long the FSR label stays after the first upscale or the toggle key
 
 struct DeviceTable {
   void** vtbl;
@@ -215,6 +217,9 @@ struct State {
   LONGLONG last_taa = 0;      // a frame is the time between two TAA draws
   LONGLONG timing_start = 0;
   FrameTimes times;
+  Label label;
+  LONGLONG label_until = 0;   // QPC time the label hides; 0 when hidden
+  bool label_failed = false;
   int failures = 0;
   bool failure_logged = false;
   bool frame_skip_logged = false;
@@ -238,8 +243,16 @@ void sync_generation() {
   g_active.store(true);
 }
 
+void show_label() {
+  LARGE_INTEGER now{}, freq{};
+  QueryPerformanceCounter(&now);
+  QueryPerformanceFrequency(&freq);
+  g_s.label_until = now.QuadPart + static_cast<LONGLONG>(kLabelSeconds * static_cast<double>(freq.QuadPart));
+}
+
 void stand_down(const char* why) {
   log::write("%s; the game runs as without the mod", why);
+  show_label();
   g_s.stood_down = true;
   g_s.upscaling = false;
   g_s.upscaler.reset();
@@ -301,6 +314,7 @@ void poll_toggle() {
     g_enabled.store(on);
     if (on) g_s.force_reset = true;
     log::write("toggle key: mod %s", on ? "on" : "off (the game's own FSR 1.0)");
+    show_label();
   }
   g_s.key_down = down;
 }
@@ -486,10 +500,44 @@ bool easu_draw(ID3D11DeviceContext* ctx) {
   g_s.failures = 0;
   if (!g_s.version_logged) {
     g_s.version_logged = true;
+    show_label();
     log::write("%s upscales %ux%u to %ux%u", g_s.upscaler->version_name().c_str(), p.render_width, p.render_height,
                p.display_width, p.display_height);
   }
   return true;
+}
+
+std::string label_text() {
+  if (g_s.stood_down) return "FSR 1.0 (game) - mod stopped, see cotw-fsr.log";
+  if (!g_enabled.load()) return "FSR 1.0 (game)";
+  if (g_s.upscaler && !g_s.upscaler->version_name().empty()) return g_s.upscaler->version_name();
+  return "FSR (mod)";
+}
+
+// After the EASU pass, whether the mod or the game drew it, while the label is due. A failure only turns the label off.
+void draw_label(ID3D11DeviceContext* ctx) {
+  if (!g_s.label_until || g_s.label_failed) return;
+  LARGE_INTEGER now{};
+  QueryPerformanceCounter(&now);
+  if (now.QuadPart >= g_s.label_until) {
+    g_s.label_until = 0;
+    return;
+  }
+  ComPtr<ID3D11RenderTargetView> rtv;
+  ctx->OMGetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+  const ComPtr<ID3D11Texture2D> target = rtv ? texture_of(rtv.Get()) : nullptr;
+  if (!target) return;
+  std::string why;
+  bool ok = false;
+  try {
+    ok = g_s.label.draw(ctx, target.Get(), label_text(), why);
+  } catch (const std::exception& e) {
+    why = e.what();
+  }
+  if (!ok) {
+    g_s.label_failed = true;
+    log::write("the on-screen FSR label is off: %s", why.c_str());
+  }
 }
 
 template <typename F>
@@ -590,7 +638,11 @@ void STDMETHODCALLTYPE draw(ID3D11DeviceContext* c, UINT vertices, UINT first) {
   if (c == g_immediate.load(std::memory_order_relaxed)) {
     if (!g_s.shader_check_done && ++g_s.draws >= kShaderCheckDraws) check_shaders_found();
     if (g_s.bound == Kind::Taa && guarded(taa_draw, c)) return;
-    if (g_s.bound == Kind::Easu && guarded(easu_draw, c)) return;
+    if (g_s.bound == Kind::Easu) {
+      if (!guarded(easu_draw, c)) context_table(c).draw(c, vertices, first);
+      draw_label(c);
+      return;
+    }
   }
   context_table(c).draw(c, vertices, first);
 }

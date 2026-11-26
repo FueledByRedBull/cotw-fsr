@@ -65,6 +65,14 @@ The AMD FSR API picks the newest upscaler the card supports: FSR 4.1 on RX 7000 
 
 Open: AMD's naming guidelines (gpuopen.com/amd-fsr-naming-guidelines) are to be read before the mod is given a public name with "FSR" in it.
 
+Measured on an RX 7800 XT at 1715x964 to 2560x1440: FSR 4.1.2 takes 1.6 ms of GPU time a frame, FSR 3.1.6 0.6 ms, so FSR 3.1 is the better pick on RX 7000 cards when frame rate matters. The install notes say so; `auto` stays the default.
+
+## On-screen label
+
+For 3 seconds after the first upscale, after each toggle and after a stand-down, the mod copies a small text label (the FSR version, or "FSR 1.0 (game)") into the top-right corner of the EASU output. The text is drawn once with GDI (part of Windows) into a texture, and each frame is one `CopySubresourceRegion`. The game's HUD draws later, so it stays on top, and the label hides on its own so it stays out of screenshots.
+
+- Alternatives: hooking `Present` and drawing there (one more hook, and the label would cover the HUD); a bitmap font and a pixel shader (more code for the same result).
+
 ## Build
 
 C++20, MSVC from Visual Studio Build Tools 2022, CMake with the Visual Studio generator, static runtime so the DLL needs no redistributable. Tests are small programs run by CTest; no test framework.
