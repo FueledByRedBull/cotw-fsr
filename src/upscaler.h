@@ -49,6 +49,14 @@ class Upscaler {
   // the FSR context.
   const std::string& version_name() const;
 
+  // FSR's GPU time, from timestamps around its work on the D3D12 queue, summed over the upscales that finished since
+  // the last call. Zero frames on a card without GPU timestamps.
+  struct GpuTime {
+    double ms;
+    unsigned frames;
+  };
+  GpuTime take_gpu_time();
+
   struct Impl;
 
  private:

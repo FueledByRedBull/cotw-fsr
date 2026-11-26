@@ -236,6 +236,11 @@ int main() {
     std::printf("auto: %s\n", up->version_name().c_str());
     if (up->version_name().rfind("FSR ", 0) != 0) return fail("the version name does not start with \"FSR \"");
     if (read_log().find(up->version_name()) == std::string::npos) return fail("the chosen version was not logged");
+    ctx->Flush();
+    const cotw::Upscaler::GpuTime gpu = up->take_gpu_time();  // waits for no frame, so not all 10 have to be in
+    std::printf("FSR on the GPU: %.3f ms over %u frames\n", gpu.frames ? gpu.ms / gpu.frames : 0.0, gpu.frames);
+    if (gpu.frames == 0 || !(gpu.ms > 0.0)) return fail("no FSR GPU time came back after 10 upscales");
+    if (up->take_gpu_time().frames != 0) return fail("the GPU time was not cleared once taken");
     err = run(*up, ctx.Get(), state, quality, 5, tolerance);
     if (!err.empty()) return fail("auto, after a size change: " + err);
   }

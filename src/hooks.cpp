@@ -22,6 +22,7 @@
 #include "frame_math.h"
 #include "hooks_testing.h"
 #include "log.h"
+#include "timing.h"
 #include "upscaler.h"
 
 namespace cotw::hooks {
@@ -56,6 +57,7 @@ constexpr UINT kCb1Bytes = 48;          // TAA cb1: 3 x float4
 constexpr UINT kViewProjOffset = 464;   // Globals[29..32]
 constexpr UINT kViewProjBytes = 64;
 constexpr int kGlobalsWatches = 4;      // VS cb0 buffers remembered, in case the game rotates them
+constexpr double kTimingSeconds = 10.0; // how often the log gets a frame-time line
 
 struct DeviceTable {
   void** vtbl;
@@ -210,6 +212,9 @@ struct State {
   unsigned render_w = 0, render_h = 0;
   unsigned last_render_w = 0, last_render_h = 0, last_display_w = 0, last_display_h = 0;
   LONGLONG last_upscale = 0;
+  LONGLONG last_taa = 0;      // a frame is the time between two TAA draws
+  LONGLONG timing_start = 0;
+  FrameTimes times;
   int failures = 0;
   bool failure_logged = false;
   bool frame_skip_logged = false;
@@ -300,8 +305,35 @@ void poll_toggle() {
   g_s.key_down = down;
 }
 
+// Called at each TAA draw, before anything changes: the frame that just ended is filed under what drew it.
+void note_frame(bool easu_followed) {
+  LARGE_INTEGER now{}, freq{};
+  QueryPerformanceCounter(&now);
+  QueryPerformanceFrequency(&freq);
+  const double ms_per_tick = 1000.0 / static_cast<double>(freq.QuadPart);
+  if (!g_s.last_taa) {
+    g_s.last_taa = g_s.timing_start = now.QuadPart;
+    return;
+  }
+  const FrameMode mode = !easu_followed ? FrameMode::Native : g_s.upscaling ? FrameMode::Mod : FrameMode::GameFsr;
+  g_s.times.add_frame(mode, static_cast<double>(now.QuadPart - g_s.last_taa) * ms_per_tick);
+  g_s.last_taa = now.QuadPart;
+  const double seconds = static_cast<double>(now.QuadPart - g_s.timing_start) * ms_per_tick / 1000.0;
+  if (seconds < kTimingSeconds) return;
+  std::string name;
+  if (g_s.upscaler) {
+    const Upscaler::GpuTime gpu = g_s.upscaler->take_gpu_time();
+    g_s.times.add_fsr_gpu(gpu.ms, gpu.frames);
+    name = g_s.upscaler->version_name();
+  }
+  if (!g_s.times.empty()) log::write("%s", g_s.times.describe(seconds, name).c_str());
+  g_s.times = FrameTimes{};
+  g_s.timing_start = now.QuadPart;
+}
+
 bool taa_draw(ID3D11DeviceContext* ctx) {
   sync_generation();
+  note_frame(g_s.easu_since_taa);
   const bool had_taa = g_s.ever_taa_draw;
   g_s.ever_taa_draw = true;
   const bool easu_follows = g_s.easu_since_taa;

@@ -74,6 +74,14 @@ struct Upscaler::Impl {
   UINT64 fence_value = 0;  // last value signalled by either device
   UINT64 queue_done = 0;   // last value signalled by the D3D12 queue
 
+  // Two GPU timestamps per allocator around the FSR work, read once that allocator's list has finished.
+  ComPtr<ID3D12QueryHeap> timestamps;
+  ComPtr<ID3D12Resource> timestamp_readback;
+  UINT64 timestamp_hz = 0;  // 0: no GPU timing on this card
+  bool timed[kAllocators] = {};
+  double gpu_ms = 0.0;
+  unsigned gpu_frames = 0;
+
   HMODULE loader = nullptr;
   ffxFunctions ffx{};
   bool override_version = false;
@@ -111,6 +119,56 @@ struct Upscaler::Impl {
 
   void wait_idle() {
     if (fence12 && fence_event) wait_for(queue_done);
+  }
+
+  // Adds the FSR GPU time of every allocator whose list has finished. Never waits.
+  void collect_timestamps() {
+    if (!timestamp_hz) return;
+    const UINT64 done = fence12->GetCompletedValue();
+    for (unsigned slot = 0; slot < kAllocators; ++slot) {
+      if (!timed[slot] || allocator_done[slot] > done) continue;
+      timed[slot] = false;
+      const D3D12_RANGE read{slot * 2 * sizeof(UINT64), (slot + 1) * 2 * sizeof(UINT64)};
+      void* mapped = nullptr;
+      if (FAILED(timestamp_readback->Map(0, &read, &mapped))) continue;
+      const UINT64* t = static_cast<const UINT64*>(mapped) + slot * 2;
+      if (t[1] > t[0]) {
+        gpu_ms += static_cast<double>(t[1] - t[0]) * 1000.0 / static_cast<double>(timestamp_hz);
+        ++gpu_frames;
+      }
+      const D3D12_RANGE written{0, 0};
+      timestamp_readback->Unmap(0, &written);
+    }
+  }
+
+  // GPU timing is only for the log, so a card without it still upscales.
+  void make_timestamps() {
+    UINT64 hz = 0;
+    HRESULT hr = queue->GetTimestampFrequency(&hz);
+    D3D12_QUERY_HEAP_DESC qd{};
+    qd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+    qd.Count = 2 * kAllocators;
+    if (SUCCEEDED(hr)) hr = dev12->CreateQueryHeap(&qd, IID_PPV_ARGS(&timestamps));
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC d{};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    d.Width = 2 * kAllocators * sizeof(UINT64);
+    d.Height = 1;
+    d.DepthOrArraySize = 1;
+    d.MipLevels = 1;
+    d.SampleDesc.Count = 1;
+    d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (SUCCEEDED(hr))
+      hr = dev12->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                          IID_PPV_ARGS(&timestamp_readback));
+    if (FAILED(hr) || hz == 0) {
+      log::write("upscaler: no GPU timing on this card (%s)", failed("timestamp queries", hr).c_str());
+      timestamps.Reset();
+      timestamp_readback.Reset();
+      return;
+    }
+    timestamp_hz = hz;
   }
 
   bool create_context(unsigned rw, unsigned rh, unsigned dw, unsigned dh, ffxContext& out, std::string& why) {
@@ -225,10 +283,12 @@ struct Upscaler::Impl {
   bool record(const UpscaleParams& p, bool reset, std::string& why) {
     unsigned slot = next_allocator;
     if (!wait_for(allocator_done[slot])) return fail(why, "waiting for a command allocator failed");
+    collect_timestamps();  // before this slot's timestamps are written again
     HRESULT hr = allocators[slot]->Reset();
     if (FAILED(hr)) return fail(why, failed("ID3D12CommandAllocator::Reset", hr));
     hr = list->Reset(allocators[slot].Get(), nullptr);
     if (FAILED(hr)) return fail(why, failed("ID3D12GraphicsCommandList::Reset", hr));
+    if (timestamp_hz) list->EndQuery(timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2);
 
     ID3D12Resource* inputs[] = {color.d3d12.Get(), depth.d3d12.Get(), motion.d3d12.Get()};
     D3D12_RESOURCE_BARRIER barriers[4] = {};
@@ -271,6 +331,11 @@ struct Upscaler::Impl {
 
     for (auto& b : barriers) std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
     list->ResourceBarrier(4, barriers);
+    if (timestamp_hz) {
+      list->EndQuery(timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2 + 1);
+      list->ResolveQueryData(timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2, 2, timestamp_readback.Get(),
+                             slot * 2 * sizeof(UINT64));
+    }
     hr = list->Close();
     if (FAILED(hr)) return fail(why, failed("ID3D12GraphicsCommandList::Close", hr));
     return true;
@@ -348,6 +413,7 @@ std::unique_ptr<Upscaler> Upscaler::create(ID3D11Device* game, const Config& cfg
     why = failed("CreateCommandList", hr);
     return nullptr;
   }
+  m->make_timestamps();
 
   hr = m->dev12->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&m->fence12));
   if (FAILED(hr)) {
@@ -508,6 +574,7 @@ bool Upscaler::upscale(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* color
   if (FAILED(hr)) return m.fail(why, failed("ID3D12CommandQueue::Signal", hr));
   m.queue_done = m.fence_value;
   m.allocator_done[m.next_allocator] = m.fence_value;
+  m.timed[m.next_allocator] = m.timestamp_hz != 0;
   m.next_allocator = (m.next_allocator + 1) % kAllocators;
   hr = m.ctx4->Wait(m.fence11.Get(), m.fence_value);
   if (FAILED(hr)) return m.fail(why, failed("ID3D11DeviceContext4::Wait", hr));
@@ -518,5 +585,14 @@ bool Upscaler::upscale(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* color
 }
 
 const std::string& Upscaler::version_name() const { return impl_->name; }
+
+Upscaler::GpuTime Upscaler::take_gpu_time() {
+  Impl& m = *impl_;
+  m.collect_timestamps();
+  const GpuTime t{m.gpu_ms, m.gpu_frames};
+  m.gpu_ms = 0.0;
+  m.gpu_frames = 0;
+  return t;
+}
 
 }  // namespace cotw

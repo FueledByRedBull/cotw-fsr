@@ -27,7 +27,7 @@ add_custom_command(
   VERBATIM)
 
 # Code with no D3D in it, shared by the mod and the tests.
-add_library(cotw_core STATIC src/config.cpp src/frame_math.cpp src/log.cpp)
+add_library(cotw_core STATIC src/config.cpp src/frame_math.cpp src/log.cpp src/timing.cpp)
 target_include_directories(cotw_core PUBLIC src)
 
 # FSR on the mod's own D3D12 device.
@@ -66,6 +66,10 @@ add_test(NAME math_test COMMAND math_test)
 add_executable(config_test tests/config_test.cpp)
 target_link_libraries(config_test PRIVATE cotw_core)
 add_test(NAME config_test COMMAND config_test)
+
+add_executable(timing_test tests/timing_test.cpp)
+target_link_libraries(timing_test PRIVATE cotw_core)
+add_test(NAME timing_test COMMAND timing_test)
 
 # Needs a D3D12 graphics card; exits 77 (skipped) on a machine without one.
 add_executable(upscaler_test tests/upscaler_test.cpp)
