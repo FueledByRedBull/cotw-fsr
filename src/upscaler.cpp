@@ -26,6 +26,7 @@ using Microsoft::WRL::ComPtr;
 
 constexpr wchar_t kLoaderDll[] = L"amd_fidelityfx_loader_dx12.dll";
 constexpr unsigned kAllocators = 3;
+constexpr unsigned kSpans = 8;  // D3D11 timestamp sets in flight; a set still unread is skipped, never waited on
 
 std::string failed(const char* what, long code) {
   char buf[256];
@@ -81,6 +82,17 @@ struct Upscaler::Impl {
   bool timed[kAllocators] = {};
   double gpu_ms = 0.0;
   unsigned gpu_frames = 0;
+
+  // On the game's GPU timeline, from the colour copy to the copy back: FSR plus the hand-over between the devices.
+  struct Span {
+    ComPtr<ID3D11Query> disjoint, begin, end;
+    bool pending = false;
+  };
+  Span spans[kSpans];
+  unsigned next_span = 0;
+  bool span_timing = false;
+  double span_ms = 0.0;
+  unsigned span_frames = 0;
 
   HMODULE loader = nullptr;
   ffxFunctions ffx{};
@@ -139,6 +151,57 @@ struct Upscaler::Impl {
       const D3D12_RANGE written{0, 0};
       timestamp_readback->Unmap(0, &written);
     }
+  }
+
+  // Runs the recorded list on D3D12 once the game's device has copied the colour in, and makes the game's device wait
+  // for it before copying the result back. GPU waits only.
+  bool hand_over(ID3D11DeviceContext* ctx, std::string& why) {
+    HRESULT hr = ctx4->Signal(fence11.Get(), ++fence_value);
+    if (FAILED(hr)) return fail(why, failed("ID3D11DeviceContext4::Signal", hr));
+    ctx->Flush();
+    hr = queue->Wait(fence12.Get(), fence_value);
+    if (FAILED(hr)) return fail(why, failed("ID3D12CommandQueue::Wait", hr));
+    ID3D12CommandList* lists[] = {list.Get()};
+    queue->ExecuteCommandLists(1, lists);
+    hr = queue->Signal(fence12.Get(), ++fence_value);
+    if (FAILED(hr)) return fail(why, failed("ID3D12CommandQueue::Signal", hr));
+    queue_done = fence_value;
+    allocator_done[next_allocator] = fence_value;
+    timed[next_allocator] = timestamp_hz != 0;
+    next_allocator = (next_allocator + 1) % kAllocators;
+    hr = ctx4->Wait(fence11.Get(), fence_value);
+    if (FAILED(hr)) return fail(why, failed("ID3D11DeviceContext4::Wait", hr));
+    return true;
+  }
+
+  // Adds every finished span. Never flushes or waits.
+  void collect_spans() {
+    for (Span& s : spans) {
+      if (!s.pending) continue;
+      D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{};
+      UINT64 t0 = 0, t1 = 0;
+      const UINT flags = D3D11_ASYNC_GETDATA_DONOTFLUSH;
+      if (ctx4->GetData(s.disjoint.Get(), &dj, sizeof dj, flags) != S_OK ||
+          ctx4->GetData(s.begin.Get(), &t0, sizeof t0, flags) != S_OK ||
+          ctx4->GetData(s.end.Get(), &t1, sizeof t1, flags) != S_OK)
+        continue;
+      s.pending = false;
+      if (dj.Disjoint || dj.Frequency == 0 || t1 <= t0) continue;
+      span_ms += static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(dj.Frequency);
+      ++span_frames;
+    }
+  }
+
+  void make_spans() {
+    D3D11_QUERY_DESC dj{D3D11_QUERY_TIMESTAMP_DISJOINT, 0}, ts{D3D11_QUERY_TIMESTAMP, 0};
+    HRESULT hr = S_OK;
+    for (Span& s : spans) {
+      if (SUCCEEDED(hr)) hr = dev11->CreateQuery(&dj, &s.disjoint);
+      if (SUCCEEDED(hr)) hr = dev11->CreateQuery(&ts, &s.begin);
+      if (SUCCEEDED(hr)) hr = dev11->CreateQuery(&ts, &s.end);
+    }
+    span_timing = SUCCEEDED(hr);
+    if (!span_timing) log::write("upscaler: no timing on the game's device (%s)", failed("CreateQuery", hr).c_str());
   }
 
   // GPU timing is only for the log, so a card without it still upscales.
@@ -414,6 +477,7 @@ std::unique_ptr<Upscaler> Upscaler::create(ID3D11Device* game, const Config& cfg
     return nullptr;
   }
   m->make_timestamps();
+  m->make_spans();
 
   hr = m->dev12->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&m->fence12));
   if (FAILED(hr)) {
@@ -561,27 +625,31 @@ bool Upscaler::upscale(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* color
   }
   if (!m.record(p, p.reset || fresh, why)) return false;
 
+  Impl::Span* span = nullptr;
+  if (m.span_timing) {
+    m.collect_spans();
+    Impl::Span& s = m.spans[m.next_span];
+    if (!s.pending) {
+      span = &s;
+      m.next_span = (m.next_span + 1) % kSpans;
+      ctx->Begin(s.disjoint.Get());
+      ctx->End(s.begin.Get());
+    }
+  }
+
   D3D11_BOX in_box{0, 0, 0, p.render_width, p.render_height, 1};
   ctx->CopySubresourceRegion(m.color.d3d11.Get(), 0, 0, 0, 0, src.Get(), 0, &in_box);
-  HRESULT hr = m.ctx4->Signal(m.fence11.Get(), ++m.fence_value);
-  if (FAILED(hr)) return m.fail(why, failed("ID3D11DeviceContext4::Signal", hr));
-  ctx->Flush();
-  hr = m.queue->Wait(m.fence12.Get(), m.fence_value);
-  if (FAILED(hr)) return m.fail(why, failed("ID3D12CommandQueue::Wait", hr));
-  ID3D12CommandList* lists[] = {m.list.Get()};
-  m.queue->ExecuteCommandLists(1, lists);
-  hr = m.queue->Signal(m.fence12.Get(), ++m.fence_value);
-  if (FAILED(hr)) return m.fail(why, failed("ID3D12CommandQueue::Signal", hr));
-  m.queue_done = m.fence_value;
-  m.allocator_done[m.next_allocator] = m.fence_value;
-  m.timed[m.next_allocator] = m.timestamp_hz != 0;
-  m.next_allocator = (m.next_allocator + 1) % kAllocators;
-  hr = m.ctx4->Wait(m.fence11.Get(), m.fence_value);
-  if (FAILED(hr)) return m.fail(why, failed("ID3D11DeviceContext4::Wait", hr));
-
-  D3D11_BOX out_box{0, 0, 0, p.display_width, p.display_height, 1};
-  ctx->CopySubresourceRegion(dst.Get(), 0, 0, 0, 0, m.output.d3d11.Get(), 0, &out_box);
-  return true;
+  const bool handed = m.hand_over(ctx, why);
+  if (handed) {
+    D3D11_BOX out_box{0, 0, 0, p.display_width, p.display_height, 1};
+    ctx->CopySubresourceRegion(dst.Get(), 0, 0, 0, 0, m.output.d3d11.Get(), 0, &out_box);
+  }
+  if (span) {
+    ctx->End(span->end.Get());
+    ctx->End(span->disjoint.Get());
+    span->pending = true;
+  }
+  return handed;
 }
 
 const std::string& Upscaler::version_name() const { return impl_->name; }
@@ -589,9 +657,10 @@ const std::string& Upscaler::version_name() const { return impl_->name; }
 Upscaler::GpuTime Upscaler::take_gpu_time() {
   Impl& m = *impl_;
   m.collect_timestamps();
-  const GpuTime t{m.gpu_ms, m.gpu_frames};
-  m.gpu_ms = 0.0;
-  m.gpu_frames = 0;
+  if (m.span_timing) m.collect_spans();
+  const GpuTime t{m.gpu_ms, m.gpu_frames, m.span_ms, m.span_frames};
+  m.gpu_ms = m.span_ms = 0.0;
+  m.gpu_frames = m.span_frames = 0;
   return t;
 }
 

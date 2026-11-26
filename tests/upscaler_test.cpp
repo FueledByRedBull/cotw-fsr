@@ -236,11 +236,24 @@ int main() {
     std::printf("auto: %s\n", up->version_name().c_str());
     if (up->version_name().rfind("FSR ", 0) != 0) return fail("the version name does not start with \"FSR \"");
     if (read_log().find(up->version_name()) == std::string::npos) return fail("the chosen version was not logged");
+    // Timing never waits for the GPU, so poll for up to a second until both kinds of timestamp are in.
     ctx->Flush();
-    const cotw::Upscaler::GpuTime gpu = up->take_gpu_time();  // waits for no frame, so not all 10 have to be in
-    std::printf("FSR on the GPU: %.3f ms over %u frames\n", gpu.frames ? gpu.ms / gpu.frames : 0.0, gpu.frames);
+    cotw::Upscaler::GpuTime gpu{};
+    for (int i = 0; i < 100 && (gpu.frames == 0 || gpu.span_frames == 0); ++i) {
+      const cotw::Upscaler::GpuTime t = up->take_gpu_time();
+      gpu.ms += t.ms;
+      gpu.frames += t.frames;
+      gpu.span_ms += t.span_ms;
+      gpu.span_frames += t.span_frames;
+      Sleep(10);
+    }
+    std::printf("FSR on the GPU: %.3f ms over %u frames; with the hand-over %.3f ms over %u frames\n",
+                gpu.frames ? gpu.ms / gpu.frames : 0.0, gpu.frames,
+                gpu.span_frames ? gpu.span_ms / gpu.span_frames : 0.0, gpu.span_frames);
     if (gpu.frames == 0 || !(gpu.ms > 0.0)) return fail("no FSR GPU time came back after 10 upscales");
-    if (up->take_gpu_time().frames != 0) return fail("the GPU time was not cleared once taken");
+    if (gpu.span_frames == 0 || !(gpu.span_ms > 0.0)) return fail("no hand-over time came back after 10 upscales");
+    const cotw::Upscaler::GpuTime again = up->take_gpu_time();
+    if (again.frames != 0 || again.span_frames != 0) return fail("the GPU times were not cleared once taken");
     err = run(*up, ctx.Get(), state, quality, 5, tolerance);
     if (!err.empty()) return fail("auto, after a size change: " + err);
   }

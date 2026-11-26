@@ -217,6 +217,7 @@ struct State {
   LONGLONG last_taa = 0;      // a frame is the time between two TAA draws
   LONGLONG timing_start = 0;
   FrameTimes times;
+  LONGLONG taa_cpu = 0;       // QPC ticks the mod spent in this frame's TAA draw
   Label label;
   LONGLONG label_until = 0;   // QPC time the label hides; 0 when hidden
   bool label_failed = false;
@@ -338,6 +339,7 @@ void note_frame(bool easu_followed) {
   if (g_s.upscaler) {
     const Upscaler::GpuTime gpu = g_s.upscaler->take_gpu_time();
     g_s.times.add_fsr_gpu(gpu.ms, gpu.frames);
+    g_s.times.add_handover(gpu.span_ms, gpu.span_frames);
     name = g_s.upscaler->version_name();
   }
   if (!g_s.times.empty()) log::write("%s", g_s.times.describe(seconds, name).c_str());
@@ -637,9 +639,27 @@ void follow(ID3D11DeviceContext* c) {
 void STDMETHODCALLTYPE draw(ID3D11DeviceContext* c, UINT vertices, UINT first) {
   if (c == g_immediate.load(std::memory_order_relaxed)) {
     if (!g_s.shader_check_done && ++g_s.draws >= kShaderCheckDraws) check_shaders_found();
-    if (g_s.bound == Kind::Taa && guarded(taa_draw, c)) return;
+    LARGE_INTEGER t0{}, t1{};
+    if (g_s.bound == Kind::Taa) {
+      QueryPerformanceCounter(&t0);
+      if (guarded(taa_draw, c)) {
+        QueryPerformanceCounter(&t1);
+        g_s.taa_cpu = t1.QuadPart - t0.QuadPart;
+        return;
+      }
+    }
     if (g_s.bound == Kind::Easu) {
-      if (!guarded(easu_draw, c)) context_table(c).draw(c, vertices, first);
+      QueryPerformanceCounter(&t0);
+      if (guarded(easu_draw, c)) {
+        QueryPerformanceCounter(&t1);
+        LARGE_INTEGER freq{};
+        QueryPerformanceFrequency(&freq);
+        g_s.times.add_mod_cpu(static_cast<double>(t1.QuadPart - t0.QuadPart + g_s.taa_cpu) * 1000.0 /
+                              static_cast<double>(freq.QuadPart));
+      } else {
+        context_table(c).draw(c, vertices, first);
+      }
+      g_s.taa_cpu = 0;
       draw_label(c);
       return;
     }
