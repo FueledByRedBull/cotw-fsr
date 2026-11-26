@@ -1,0 +1,31 @@
+COTW FSR: AMD FSR 4.1 / 3.1 upscaling for theHunter: Call of the Wild
+
+INSTALL
+1. Copy these four files into the game folder, next to theHunterCotW_F.exe:
+     d3d11.dll
+     amd_fidelityfx_loader_dx12.dll
+     amd_fidelityfx_upscaler_dx12.dll
+     cotw-fsr.ini
+   On Steam: right-click the game > Manage > Browse local files.
+2. Start the game. In the graphics settings set Anti-aliasing to TAA and pick an FSR level
+   (Ultra Quality, Quality, Balanced or Performance). The mod uses the game's own resolution for that level.
+3. Play. Press End to switch the mod off and on and compare with the game's own FSR 1.0.
+
+CHECK IT RAN
+The mod writes cotw-fsr.log in the game folder. A working run has a line like:
+     FSR 4.1.2 upscales 1715x964 to 2560x1440
+If the mod cannot run, the game plays as if it were not there, and the log says why.
+
+IF THE PICTURE WOBBLES OR SHIMMERS WHEN YOU STAND STILL
+Open cotw-fsr.ini, set flip_jitter_y = true, save, and restart the game.
+
+SETTINGS (cotw-fsr.ini)
+  upscaler = auto        auto picks FSR 4.1 on cards that run it, FSR 3.1 on the rest; fsr3 forces FSR 3.1
+  toggle_key = End       the on/off key
+  flip_jitter_y = false  see above
+  mip_bias_offset = -1.0 sharper textures at the lower render resolution; 0.0 leaves the game's value
+
+UNINSTALL
+Delete the four files (and cotw-fsr.log) from the game folder. Nothing else in the game is changed.
+
+The two AMD DLLs are AMD's FSR SDK 2.4.0 files, unmodified, under the MIT licence in AMD-FSR-LICENSE.txt.
