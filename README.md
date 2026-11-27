@@ -4,7 +4,7 @@ A drop-in `d3d11.dll` that replaces the FSR 1.0 upscaler in theHunter: Call of t
 
 The game renders at a lower resolution and scales up with FSR 1.0, which only sharpens a single frame. This mod runs AMD's temporal upscaler at that same step instead. It keeps the game's own render scale, sharpening, effects and HUD, and uses the game's jitter, depth and motion vectors. Press F10 in game to switch back to the game's own FSR 1.0 and compare. If anything it needs is missing, the mod stands down and the game runs as if it were not installed.
 
-Status: feature-complete; played in single player on a Radeon RX 7800 XT (FSR 4.1.2 and FSR 3.1.6) and a GeForce GTX 1650 Ti laptop (FSR 3.1.6).
+Status: finished and played in single player on a Radeon RX 7800 XT (FSR 4.1.2 and FSR 3.1.6) and a GeForce GTX 1650 Ti laptop (FSR 3.1.6).
 
 ## Install
 

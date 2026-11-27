@@ -11,4 +11,4 @@ First release.
 - A label in the top-right corner names the running upscaler for 3 seconds.
 - `upscaler = fsr3` forces FSR 3.1, which is much faster on Radeon RX 7000 cards.
 - Sharper texture bias while upscaling, set by `mip_bias_offset`.
-- `cotw-fsr.log` records the upscaler, the resolutions, and frame times every 10 seconds. If the mod cannot run, it says why there, and the game runs as without the mod.
+- `cotw-fsr.log` records the upscaler, the resolutions, and frame times every 10 seconds. If the mod cannot run, the log says why, and the game runs as if the mod were not there.

@@ -10,7 +10,10 @@ The text for each field of the Nexus Mods upload form. The long description is i
 | Mod name | COTW FSR - AMD FSR 4.1 and FSR 3.1 Upscaling |
 | Version | 1.0.0 |
 | Language | English |
-| Category | pick the graphics or visuals category from the form's list (not checked: Nexus blocks automated page reads) |
+| Category | Visuals and Graphics |
+| Author or team name | FueledByRedBull |
+| Tags | graphics or visual tags from the form's list. Not Textures (the mod adds none) and not Performance Optimization (it costs more GPU time than the game's FSR 1.0). |
+| Generative AI usage | Mod Content: AI-Generated (AI wrote most of the code). Media: AI-Generated (the page text). |
 | Adult content | No |
 
 Brief overview (the summary shown in search results):
@@ -40,8 +43,8 @@ Changelog for 1.0.0: "First release." The full list is in [CHANGELOG.md](../../C
 
 ## Images
 
-Nexus shows the first image as the mod's thumbnail. Take them in game with the mod on and off (F10), from the same spot, after the top-right label has gone (3 seconds):
+Nexus shows the first image as the mod's thumbnail (1920x1080 recommended; the optional header is 1300x372). Take them in game with the mod on and off (F10), from the same spot, after the top-right label has gone (3 seconds):
 
-1. The same scene with the game's FSR 1.0 and with the mod, at the same FSR level. Grass, fur or a fence line show the difference best.
+1. The same scene with the game's FSR 1.0 and with the mod, at the same FSR level, as a before/after pair with the form's "Add comparison" button. Grass, fur or a fence line show the difference best.
 2. A view through a scope or binoculars with the mod on.
 3. The top-right label, cropped.
