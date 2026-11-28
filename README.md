@@ -4,7 +4,7 @@ A drop-in `d3d11.dll` that replaces the FSR 1.0 upscaler in theHunter: Call of t
 
 The game renders at a lower resolution and scales up with FSR 1.0, which only sharpens a single frame. This mod runs AMD's temporal upscaler at that same step instead. It keeps the game's own render scale, sharpening, effects and HUD, and uses the game's jitter, depth and motion vectors. Press F10 in game to switch back to the game's own FSR 1.0 and compare. If anything it needs is missing, the mod stands down and the game runs as if it were not installed.
 
-Status: finished and played in single player on a Radeon RX 7800 XT (FSR 4.1.2 and FSR 3.1.6) and a GeForce GTX 1650 Ti laptop (FSR 3.1.6). The colour handling for FSR 3.1 described under "How it works" came after that. It has passed the mod's own test on the Radeon card, but has not yet been judged by eye in the game or run on a GeForce card.
+Status: played in single player on a Radeon RX 7800 XT with FSR 4.1.2 and FSR 3.1.6. FSR 3.1's colour handling (see "How it works") has not yet run on a GeForce or Intel card. A GeForce GTX 1650 Ti laptop played FSR 3.1.6 on an earlier build, before that step existed.
 
 ## Install
 
@@ -14,7 +14,7 @@ Requirements:
 - A graphics card and driver with DirectX 12. FSR 4.1 runs on the Radeon cards AMD's loader picks for it, and FSR 3.1 on the rest, including NVIDIA cards.
 - In the game's graphics settings: anti-aliasing on TAA and an FSR level (Ultra Quality, Quality, Balanced or Performance).
 
-Players get the release zip from Nexus Mods. Copy these four files from it into the game folder, next to `theHunterCotW_F.exe` (on Steam: right-click the game > Manage > Browse local files):
+Download `COTW-FSR-1.0.0.zip` from the [GitHub Releases page](https://github.com/FueledByRedBull/cotw-fsr/releases). Copy these four files from it into the game folder, next to `theHunterCotW_F.exe` (on Steam: right-click the game > Manage > Browse local files):
 
 ```text
 d3d11.dll
@@ -66,7 +66,7 @@ FSR costs GPU time on top of what the game's FSR 1.0 costs, and the mod adds a h
 
 On Radeon RX 7000 cards `upscaler = fsr3` is much faster than FSR 4.1. On slower cards, a lower FSR level in the game's menu wins back the frame rate.
 
-These GPU times come from the 1.0.0 release. Since then FSR 3.1 also decodes the game's colour and encodes the result again (see "How it works"), which is more GPU work and one more display-size texture. The table does not include it, and there are no in-game figures for it yet.
+These GPU times were measured before FSR 3.1's colour decode and encode step was added (see "How it works"). That step is more GPU work and one more display-size texture, and the table does not include it.
 
 Video memory, as the mod's test measured it on a Radeon RX 7800 XT (FSR, plus the mod's own textures):
 
@@ -105,7 +105,7 @@ flowchart LR
 
 The mod finds the game's TAA and EASU passes by shader bytecode hash and patches a few entries in the D3D11 device and context function tables. It reads the jitter, depth range and field of view from the constant buffers the game already maps, so scopes and binoculars get the right FOV. Colour, depth and motion vectors go to FSR through textures and a fence shared between the two devices. FSR also needs an exposure value; the mod gives it 1.0, because the game's colour is already exposed.
 
-The game's colour is gamma-encoded, the way a screen expects it. FSR 3.1 assumes it works on linear light, where numbers add up the way real light does, and blends pixels on that basis. Given encoded colour, it drew fine bright detail against a dark background, such as thin branches against the sky, distant grass or fences, too dark and too thin. So with FSR 3.1 the mod lets FSR read the colour with the encoding undone, has it write its result as linear colour, and encodes that result again before it goes back to the game. This runs on every card that uses FSR 3.1: all GeForce and Intel cards, older Radeons, and any card with `upscaler = fsr3`. FSR 4.1 is told the colour is encoded and takes it as it is. In the mod's own test, a pattern of very thin black and white lines whose true brightness is 0.48 came out at 0.17 before and 0.43 now.
+The game's colour is gamma-encoded, the way a screen expects it. FSR 3.1 assumes it works on linear light, where numbers add up the way real light does, and blends pixels on that basis. Given encoded colour, it draws fine bright detail against a dark background, such as thin branches against the sky, distant grass or fences, too dark and too thin. So with FSR 3.1 the mod lets FSR read the colour with the encoding undone, has it write its result as linear colour, and encodes that result again before it goes back to the game. This runs on every card that uses FSR 3.1: all GeForce and Intel cards, older Radeons, and any card with `upscaler = fsr3`. FSR 4.1 is told the colour is encoded and takes it as it is. In the mod's own test, a pattern of very thin black and white lines whose true brightness is 0.48 came out at 0.17 on encoded colour and 0.43 with this step.
 
 The mod's `d3d11.dll` exports everything the system's `d3d11.dll` does, so overlays and capture tools that look up DirectX functions through the game's copy still find them. The reasons behind each choice are in [docs/decisions.md](docs/decisions.md). How the game's frame is built is in [docs/game-renderer.md](docs/game-renderer.md).
 
