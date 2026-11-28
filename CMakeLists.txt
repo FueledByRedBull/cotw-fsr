@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(cotw_fsr VERSION 1.0.0 LANGUAGES CXX RC)
+project(cotw_fsr VERSION 1.0.0 LANGUAGES CXX RC ASM_MASM)
 
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "The game is 64-bit: configure with -A x64.")
@@ -9,13 +9,13 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-add_compile_options(/W4 /permissive- /utf-8)
+add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/W4;/permissive-;/utf-8>")
 add_compile_definitions(WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 
 set(AMD_FSR ${CMAKE_SOURCE_DIR}/third_party/amd-fsr)
 set(AMD_FSR_DLLS ${AMD_FSR}/bin/amd_fidelityfx_loader_dx12.dll ${AMD_FSR}/bin/amd_fidelityfx_upscaler_dx12.dll)
 
-# The depth copy compute shader, compiled to a header at build time.
+# The compute shaders (the depth copy, and the sRGB encode after FSR 3), compiled to headers at build time.
 find_program(FXC fxc REQUIRED
   HINTS "$ENV{WindowsSdkVerBinPath}/x64" "C:/Program Files (x86)/Windows Kits/10/bin/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/x64")
 set(GEN ${CMAKE_BINARY_DIR}/generated)
@@ -25,13 +25,19 @@ add_custom_command(
   COMMAND ${FXC} /nologo /T cs_5_0 /E main /O3 /Vn g_depth_copy_cs /Fh ${GEN}/depth_copy_cs.h ${CMAKE_SOURCE_DIR}/src/depth_copy.hlsl
   DEPENDS ${CMAKE_SOURCE_DIR}/src/depth_copy.hlsl
   VERBATIM)
+add_custom_command(
+  OUTPUT ${GEN}/srgb_encode_cs.h
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${GEN}
+  COMMAND ${FXC} /nologo /T cs_5_0 /E main /O3 /Vn g_srgb_encode_cs /Fh ${GEN}/srgb_encode_cs.h ${CMAKE_SOURCE_DIR}/src/srgb_encode.hlsl
+  DEPENDS ${CMAKE_SOURCE_DIR}/src/srgb_encode.hlsl
+  VERBATIM)
 
 # Code with no D3D in it, shared by the mod and the tests.
 add_library(cotw_core STATIC src/config.cpp src/frame_math.cpp src/log.cpp src/timing.cpp)
 target_include_directories(cotw_core PUBLIC src)
 
 # FSR on the mod's own D3D12 device.
-add_library(cotw_upscaler STATIC src/upscaler.cpp ${GEN}/depth_copy_cs.h)
+add_library(cotw_upscaler STATIC src/upscaler.cpp ${GEN}/depth_copy_cs.h ${GEN}/srgb_encode_cs.h)
 target_include_directories(cotw_upscaler PUBLIC src ${GEN} ${AMD_FSR}/api/include ${AMD_FSR}/upscalers/include)
 target_link_libraries(cotw_upscaler PUBLIC cotw_core d3d11 d3d12 dxgi dxguid)
 
@@ -42,7 +48,7 @@ target_compile_definitions(cotw_hooks PRIVATE COTW_FSR_VERSION="${PROJECT_VERSIO
 
 # The mod: a d3d11.dll the game loads from its own folder instead of the system one.
 configure_file(src/version.rc.in ${GEN}/version.rc @ONLY)
-add_library(cotw_fsr SHARED src/proxy.cpp src/d3d11.def ${GEN}/version.rc)
+add_library(cotw_fsr SHARED src/proxy.cpp src/proxy_thunks.asm src/d3d11.def ${GEN}/version.rc)
 set_target_properties(cotw_fsr PROPERTIES OUTPUT_NAME d3d11)
 target_link_libraries(cotw_fsr PRIVATE cotw_hooks)
 add_custom_command(TARGET cotw_fsr POST_BUILD
@@ -66,7 +72,7 @@ include(CPack)
 enable_testing()
 
 add_executable(proxy_test tests/proxy_test.cpp)
-target_link_libraries(proxy_test PRIVATE version)
+target_link_libraries(proxy_test PRIVATE version d3d12)
 target_compile_definitions(proxy_test PRIVATE COTW_FSR_VERSION="${PROJECT_VERSION}")
 add_dependencies(proxy_test cotw_fsr)
 add_test(NAME proxy_test COMMAND proxy_test $<TARGET_FILE:cotw_fsr>)

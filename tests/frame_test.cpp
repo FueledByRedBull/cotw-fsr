@@ -224,7 +224,8 @@ bool taa_pass(Gpu& g, int n) {
   return true;
 }
 
-void easu_pass(Gpu& g) {
+// The EASU pass with `color` at t0: g.color as the game binds it, or another view to make the upscaler fail.
+void easu_pass(Gpu& g, ID3D11ShaderResourceView* color) {
   ID3D11DeviceContext* c = g.ctx.Get();
   ID3D11ShaderResourceView* none[4] = {};
   c->PSSetShaderResources(0, 4, none);
@@ -232,7 +233,7 @@ void easu_pass(Gpu& g) {
   c->OMSetRenderTargets(1, &rtv, nullptr);
   D3D11_VIEWPORT vp{0, 0, kDisplayW, kDisplayH, 0, 1};
   c->RSSetViewports(1, &vp);
-  c->PSSetShaderResources(0, 1, g.color.GetAddressOf());
+  c->PSSetShaderResources(0, 1, &color);
   c->PSSetShader(g.ps_easu.Get(), nullptr, 0);
   c->Draw(3, 0);
 }
@@ -345,7 +346,258 @@ ComPtr<ID3D11SamplerState> bind_sampler(ID3D11DeviceContext* ctx, ID3D11SamplerS
   return bound;
 }
 
+ULONG refs(IUnknown* p) {
+  p->AddRef();
+  return p->Release();
+}
+
+// Binds `s` at slot 0 through the hook, so the twin cache sees it, then leaves the slot empty.
+void bind_and_unbind(ID3D11DeviceContext* ctx, ID3D11SamplerState* s) {
+  ctx->PSSetSamplers(0, 1, &s);
+  ID3D11SamplerState* none = nullptr;
+  ctx->PSSetSamplers(0, 1, &none);
+}
+
 bool close_to(float a, float b) { return std::fabs(a - b) < 1e-4f; }
+
+// Nanoseconds a PSSetSamplers(0, 4, ...) call takes through the hook, over `calls` calls.
+double time_set_samplers(ID3D11DeviceContext* ctx, ID3D11SamplerState* const (&samplers)[4], int calls) {
+  LARGE_INTEGER t0{}, t1{}, freq{};
+  QueryPerformanceFrequency(&freq);
+  QueryPerformanceCounter(&t0);
+  for (int i = 0; i < calls; ++i) ctx->PSSetSamplers(0, 4, samplers);
+  QueryPerformanceCounter(&t1);
+  return static_cast<double>(t1.QuadPart - t0.QuadPart) * 1e9 / static_cast<double>(freq.QuadPart) / calls;
+}
+
+// PS sampler slots 0 to 3 hold `want`.
+bool samplers_bound(ID3D11DeviceContext* ctx, ID3D11SamplerState* const (&want)[4]) {
+  ID3D11SamplerState* got[4] = {};
+  ctx->PSGetSamplers(0, 4, got);
+  bool ok = true;
+  for (int i = 0; i < 4; ++i) {
+    ok = ok && got[i] == want[i];
+    if (got[i]) got[i]->Release();
+  }
+  return ok;
+}
+
+using PSSetShaderFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11PixelShader*, ID3D11ClassInstance* const*,
+                                               UINT);
+using PSSetSamplersFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, ID3D11SamplerState* const*);
+using DrawFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT);
+using MapFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT, D3D11_MAP, UINT,
+                                          D3D11_MAPPED_SUBRESOURCE*);
+using UnmapFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT);
+
+// Slots in the ID3D11DeviceContext function table, as d3d11.h lays it out.
+constexpr int kPSSetShaderSlot = 9, kPSSetSamplersSlot = 10, kDrawSlot = 13, kMapSlot = 14, kUnmapSlot = 15;
+
+// The runtime's own functions for a context, read from its function table before the hooks replace them, so the same
+// call can be made with and without a hook in the way.
+struct RuntimeCalls {
+  PSSetShaderFn ps_set_shader;
+  PSSetSamplersFn ps_set_samplers;
+  DrawFn draw;
+  MapFn map;
+  UnmapFn unmap;
+};
+
+RuntimeCalls runtime_calls(ID3D11DeviceContext* ctx) {
+  void* const* table = *reinterpret_cast<void* const* const*>(ctx);
+  return {reinterpret_cast<PSSetShaderFn>(table[kPSSetShaderSlot]),
+          reinterpret_cast<PSSetSamplersFn>(table[kPSSetSamplersSlot]), reinterpret_cast<DrawFn>(table[kDrawSlot]),
+          reinterpret_cast<MapFn>(table[kMapSlot]), reinterpret_cast<UnmapFn>(table[kUnmapSlot])};
+}
+
+// Reads a table slot the way a call through the interface does, so a call made with the runtime's own pointer carries
+// the same two loads and the difference to a hooked call is the hook.
+void touch_slot(ID3D11DeviceContext* ctx, int slot) {
+  (void)*static_cast<void* const volatile*>(&(*reinterpret_cast<void* const* const*>(ctx))[slot]);
+}
+
+// Nanoseconds a call takes, over the `calls` that run(calls) makes.
+template <class Run>
+double ns_a_call(Run& run, int calls) {
+  LARGE_INTEGER t0{}, t1{}, freq{};
+  QueryPerformanceFrequency(&freq);
+  QueryPerformanceCounter(&t0);
+  run(calls);
+  QueryPerformanceCounter(&t1);
+  return static_cast<double>(t1.QuadPart - t0.QuadPart) * 1e9 / static_cast<double>(freq.QuadPart) / calls;
+}
+
+constexpr int kOverheadRepeats = 31;
+
+struct Overhead {
+  double median, low, high;  // ns a call the hook adds: median and quartiles of the repeats
+  double call;               // ns the runtime's call takes without the hook, median
+  int calls;
+};
+
+// What the hook adds to one call: `hooked` and `plain` each make n calls of the same thing, through the context and
+// through the runtime's own function. They run in turn on the same context, the order flipping each repeat.
+template <class Hooked, class Plain>
+Overhead hook_overhead(Hooked hooked, Plain plain, int calls) {
+  hooked(calls);  // warm-up
+  plain(calls);
+  double added[kOverheadRepeats], base[kOverheadRepeats];
+  for (int r = 0; r < kOverheadRepeats; ++r) {
+    double with_hook = 0.0, without = 0.0;
+    if (r % 2 == 0) {
+      with_hook = ns_a_call(hooked, calls);
+      without = ns_a_call(plain, calls);
+    } else {
+      without = ns_a_call(plain, calls);
+      with_hook = ns_a_call(hooked, calls);
+    }
+    added[r] = with_hook - without;
+    base[r] = without;
+  }
+  std::sort(added, added + kOverheadRepeats);
+  std::sort(base, base + kOverheadRepeats);
+  return {added[kOverheadRepeats / 2], added[kOverheadRepeats / 4], added[kOverheadRepeats * 3 / 4],
+          base[kOverheadRepeats / 2], calls};
+}
+
+void print_overhead(const char* what, const Overhead& o) {
+  std::printf("  %s: the hook adds %.1f ns a call (quartiles %.1f to %.1f; the runtime's call alone %.1f ns; median of "
+              "%d repeats of %d calls)\n",
+              what, o.median, o.low, o.high, o.call, kOverheadRepeats, o.calls);
+}
+
+// Written through Map and Unmap of `scratch` (a dynamic buffer), then read back through `staging`: all of `fill`.
+bool map_round_trip(ID3D11DeviceContext* ctx, ID3D11Buffer* scratch, ID3D11Buffer* staging, unsigned char fill,
+                    const RuntimeCalls* runtime) {
+  D3D11_MAPPED_SUBRESOURCE m{};
+  const HRESULT hr = runtime ? runtime->map(ctx, scratch, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)
+                             : ctx->Map(scratch, 0, D3D11_MAP_WRITE_DISCARD, 0, &m);
+  if (FAILED(hr) || !m.pData) return false;
+  std::memset(m.pData, fill, 64);
+  if (runtime) runtime->unmap(ctx, scratch, 0);
+  else ctx->Unmap(scratch, 0);
+  ctx->CopyResource(staging, scratch);
+  if (FAILED(ctx->Map(staging, 0, D3D11_MAP_READ, 0, &m))) return false;
+  const auto* bytes = static_cast<const unsigned char*>(m.pData);
+  bool same = true;
+  for (int i = 0; i < 64; ++i) same = same && bytes[i] == fill;
+  ctx->Unmap(staging, 0);
+  return same;
+}
+
+// Prints what each hook adds to a call on the followed context, set against the runtime's own function for the same
+// call, and checks the hooked calls still do what they did. Printed, not asserted: it depends on the machine. Before
+// the first frame, so the runtime's Draw saved before the hooks went in is still the one in use.
+std::string measure_hook_overhead(Gpu& g, const RuntimeCalls& rt, ID3D11PixelShader* plain_ps,
+                                  ID3D11SamplerState* const (&samplers)[4]) {
+  ID3D11DeviceContext* c = g.ctx.Get();
+  ComPtr<ID3D11Buffer> scratch, staging;
+  D3D11_BUFFER_DESC bd{64, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
+  if (FAILED(g.device->CreateBuffer(&bd, nullptr, &scratch))) return "CreateBuffer (dynamic)";
+  bd = {64, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+  if (FAILED(g.device->CreateBuffer(&bd, nullptr, &staging))) return "CreateBuffer (staging)";
+
+  // A pixel shader the hooks do not recognize, so these are the game's ordinary calls.
+  ID3D11RenderTargetView* rtv = g.taa_rtv.Get();
+  c->OMSetRenderTargets(1, &rtv, nullptr);
+  const D3D11_VIEWPORT vp{0, 0, kRenderW, kRenderH, 0, 1};
+  c->RSSetViewports(1, &vp);
+  c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  c->VSSetShader(g.vs.Get(), nullptr, 0);
+  c->PSSetShader(plain_ps, nullptr, 0);
+
+  constexpr int kCalls = 200000, kMapCalls = 20000;
+  std::printf("what the hooks add to a call, one context, the runtime's own function against the hooked call:\n");
+  const Overhead draw = hook_overhead(
+      [&](int n) {
+        for (int i = 0; i < n; ++i) c->Draw(0, 0);
+      },
+      [&](int n) {
+        for (int i = 0; i < n; ++i) {
+          touch_slot(c, kDrawSlot);
+          rt.draw(c, 0, 0);
+        }
+      },
+      kCalls);
+  print_overhead("Draw", draw);
+  const Overhead shader = hook_overhead(
+      [&](int n) {
+        for (int i = 0; i < n; ++i) c->PSSetShader(plain_ps, nullptr, 0);
+      },
+      [&](int n) {
+        for (int i = 0; i < n; ++i) {
+          touch_slot(c, kPSSetShaderSlot);
+          rt.ps_set_shader(c, plain_ps, nullptr, 0);
+        }
+      },
+      kCalls);
+  print_overhead("PSSetShader", shader);
+  const Overhead set_samplers = hook_overhead(
+      [&](int n) {
+        for (int i = 0; i < n; ++i) c->PSSetSamplers(0, 4, samplers);
+      },
+      [&](int n) {
+        for (int i = 0; i < n; ++i) {
+          touch_slot(c, kPSSetSamplersSlot);
+          rt.ps_set_samplers(c, 0, 4, samplers);
+        }
+      },
+      kCalls);
+  print_overhead("PSSetSamplers (passed through)", set_samplers);
+  const Overhead maps = hook_overhead(
+      [&](int n) {
+        D3D11_MAPPED_SUBRESOURCE m{};
+        for (int i = 0; i < n; ++i) {
+          c->Map(scratch.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m);
+          c->Unmap(scratch.Get(), 0);
+        }
+      },
+      [&](int n) {
+        D3D11_MAPPED_SUBRESOURCE m{};
+        for (int i = 0; i < n; ++i) {
+          touch_slot(c, kMapSlot);
+          rt.map(c, scratch.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m);
+          touch_slot(c, kUnmapSlot);
+          rt.unmap(c, scratch.Get(), 0);
+        }
+      },
+      kMapCalls);
+  print_overhead("Map + Unmap", maps);
+  std::printf("hook overhead per call: Draw %.1f ns, PSSetShader %.1f ns, PSSetSamplers %.1f ns, Map+Unmap %.1f ns\n",
+              draw.median, shader.median, set_samplers.median, maps.median);
+
+  // The hooked calls do what the runtime's do: the draw renders, the shader and samplers are bound, a mapped write
+  // reaches the buffer.
+  const float black[4] = {0, 0, 0, 0};
+  c->ClearRenderTargetView(g.taa_rtv.Get(), black);
+  c->Draw(3, 0);
+  if (!taa_target_is(g, kA, "A")) return "a hooked Draw did not render";
+  ComPtr<ID3D11PixelShader> bound;
+  c->PSSetShader(nullptr, nullptr, 0);
+  c->PSGetShader(&bound, nullptr, nullptr);
+  if (bound) return "a hooked PSSetShader(null) left a shader bound";
+  c->PSSetShader(plain_ps, nullptr, 0);
+  c->PSGetShader(&bound, nullptr, nullptr);
+  if (bound.Get() != plain_ps) return "a hooked PSSetShader did not bind the shader";
+  c->PSSetSamplers(0, 4, samplers);
+  if (!samplers_bound(c, samplers)) return "a hooked PSSetSamplers did not bind the samplers";
+  if (!map_round_trip(c, scratch.Get(), staging.Get(), 0xA5, nullptr)) return "a hooked Map and Unmap lost the write";
+  if (!map_round_trip(c, scratch.Get(), staging.Get(), 0x5A, &rt))
+    return "the runtime's own Map and Unmap lost the write";
+  return {};
+}
+
+std::size_t count_of(const std::string& text, const std::string& part) {
+  std::size_t n = 0;
+  for (std::size_t at = text.find(part); at != std::string::npos; at = text.find(part, at + part.size())) ++n;
+  return n;
+}
+
+// The toggle key and the foreground window, as the test sets them.
+bool g_key_down = false;
+bool g_our_window_in_front = false;
+bool fake_key_is_down(int) { return g_key_down; }
+bool fake_our_window_in_front() { return g_our_window_in_front; }
 
 }  // namespace
 
@@ -362,6 +614,11 @@ int main() {
     std::printf("skipped: no hardware D3D11 device\n");
     return 77;
   }
+  // Made before the hooks, so it has no twin until it is asked for again through them.
+  ComPtr<ID3D11SamplerState> early_sampler;
+  const D3D11_SAMPLER_DESC early_desc = sampler_desc(-0.4f);
+  if (FAILED(g.device->CreateSamplerState(&early_desc, &early_sampler))) return fail("CreateSamplerState (-0.4)");
+  const RuntimeCalls runtime = runtime_calls(g.ctx.Get());
   cotw::hooks::install(g.device.Get(), g.ctx.Get());
   if (read_log().find("settings:") == std::string::npos) return fail("the hooks were not installed");
 
@@ -395,11 +652,33 @@ int main() {
   }
   if (bias_of(flat_sampler.Get()) != 0.0f || twin_of(flat_sampler.Get()))
     return fail("a sampler with bias 0 was changed or has a twin");
+  if (twin_of(early_sampler.Get())) return fail("a sampler made before the hooks has a twin");
+
+  // Four distinct samplers, three with a twin, for timing PSSetSamplers.
+  ComPtr<ID3D11SamplerState> timed[3];
+  const float timed_bias[3] = {-0.25f, -0.5f, -0.75f};
+  for (int i = 0; i < 3; ++i) {
+    desc = sampler_desc(timed_bias[i]);
+    if (FAILED(g.device->CreateSamplerState(&desc, &timed[i]))) return fail("CreateSamplerState (timed)");
+  }
+  const ComPtr<ID3D11SamplerState> timed_twin[3] = {twin_of(timed[0].Get()), twin_of(timed[1].Get()),
+                                                    twin_of(timed[2].Get())};
+  if (!timed_twin[0] || !timed_twin[1] || !timed_twin[2]) return fail("a timed sampler has no twin");
+  ID3D11SamplerState* const timed_set[4] = {timed[0].Get(), flat_sampler.Get(), timed[1].Get(), timed[2].Get()};
+  ID3D11SamplerState* const timed_bound[4] = {timed_twin[0].Get(), flat_sampler.Get(), timed_twin[1].Get(),
+                                              timed_twin[2].Get()};
+  constexpr int kTimedCalls = 200000;
+
+  ComPtr<ID3D11PixelShader> plain_ps;  // the TAA shader's code under a pixel shader the hooks do not recognize
+  if (FAILED(g.device->CreatePixelShader(taa->GetBufferPointer(), taa->GetBufferSize(), nullptr, &plain_ps)))
+    return fail("shader creation through the hooked device");
+  const std::string overhead_error = measure_hook_overhead(g, runtime, plain_ps.Get(), timed_set);
+  if (!overhead_error.empty()) return fail(overhead_error);
 
   const float c_rgb[3] = {kC[0], kC[1], kC[2]};
   auto frame = [&](int n, bool with_easu) {
     if (!taa_pass(g, n)) return false;
-    if (with_easu) easu_pass(g);
+    if (with_easu) easu_pass(g, g.color.Get());
     return true;
   };
 
@@ -429,6 +708,40 @@ int main() {
   // 3. While the mod upscales, PSSetSamplers binds the twin.
   if (bind_sampler(g.ctx.Get(), scene_sampler.Get()) != twin)
     return fail("while upscaling, PSSetSamplers did not bind the sharper twin");
+  const double upscaling_ns = time_set_samplers(g.ctx.Get(), timed_set, kTimedCalls);
+  if (!samplers_bound(g.ctx.Get(), timed_bound))
+    return fail("while upscaling, PSSetSamplers of four samplers did not bind the three twins and the flat one");
+
+  //    A sampler bound before it had a twin, then asked for again (so it gets one), and a sampler made after the
+  //    binds above are both bound as their twin.
+  if (bind_sampler(g.ctx.Get(), early_sampler.Get()) != early_sampler)
+    return fail("while upscaling, a sampler with no twin was not bound as it is");
+  ComPtr<ID3D11SamplerState> early_again;
+  if (FAILED(g.device->CreateSamplerState(&early_desc, &early_again))) return fail("CreateSamplerState (-0.4 again)");
+  if (early_again != early_sampler) return fail("the same sampler description gave another sampler");
+  const ComPtr<ID3D11SamplerState> early_twin = twin_of(early_sampler.Get());
+  if (!early_twin) return fail("a sampler made before the hooks got no twin when asked for again");
+  if (bind_sampler(g.ctx.Get(), early_sampler.Get()) != early_twin)
+    return fail("while upscaling, a sampler that got its twin after it was bound was not bound as the twin");
+  ComPtr<ID3D11SamplerState> late_sampler;
+  desc = sampler_desc(-0.9f);
+  if (FAILED(g.device->CreateSamplerState(&desc, &late_sampler))) return fail("CreateSamplerState (-0.9)");
+  const ComPtr<ID3D11SamplerState> late_twin = twin_of(late_sampler.Get());
+  if (!late_twin || bind_sampler(g.ctx.Get(), late_sampler.Get()) != late_twin)
+    return fail("while upscaling, a sampler made after the others were bound was not bound as its twin");
+  ID3D11DeviceContext* const ctx = g.ctx.Get();
+  print_overhead("PSSetSamplers (while upscaling, binding the twins)",
+                 hook_overhead(
+                     [&](int n) {
+                       for (int i = 0; i < n; ++i) ctx->PSSetSamplers(0, 4, timed_set);
+                     },
+                     [&](int n) {
+                       for (int i = 0; i < n; ++i) {
+                         touch_slot(ctx, kPSSetSamplersSlot);
+                         runtime.ps_set_samplers(ctx, 0, 4, timed_set);
+                       }
+                     },
+                     kTimedCalls));
 
   // 4. A frame without EASU (the game's FSR off): the next frame's TAA runs the real shader, and the game's own
   //    sampler is bound again.
@@ -437,6 +750,10 @@ int main() {
   if (!taa_target_is(g, kA, "A")) return fail("frame 4: after a frame without EASU, the TAA shader did not run");
   if (bind_sampler(g.ctx.Get(), scene_sampler.Get()) != scene_sampler)
     return fail("while not upscaling, PSSetSamplers did not bind the game's sampler");
+  const double passed_ns = time_set_samplers(g.ctx.Get(), timed_set, kTimedCalls);
+  if (!samplers_bound(g.ctx.Get(), timed_set))
+    return fail("while not upscaling, PSSetSamplers of four samplers did not bind the game's own");
+  std::printf("PSSetSamplers: %.1f ns a call while upscaling, %.1f ns passed through\n", upscaling_ns, passed_ns);
 
   // 5. EASU comes back: frame 5 runs both shaders, frame 6 upscales again.
   if (!frame(5, true)) return fail("frame 5: Map on the hooked context");
@@ -473,6 +790,11 @@ int main() {
     std::fprintf(stderr, "  %s\n", line.c_str());
     return fail("frame 7: the frame-time line does not file the mod's, the game's and native frames");
   }
+  std::printf("%s\n", line.c_str());
+  if (line.find(", mod CPU ") == std::string::npos || line.find(" (FSR commands ") == std::string::npos ||
+      line.find(" hooked calls a frame (draw ") == std::string::npos || line.find(", sampler ") == std::string::npos ||
+      line.find(", map ") == std::string::npos)
+    return fail("frame 7: the frame-time line lacks the mod's CPU parts or the hooked calls");
 
   // 8. Once its time is up, the label is gone and the whole picture is FSR's again.
   cotw::hooks::testing::hide_label_now();
@@ -480,8 +802,72 @@ int main() {
   if (!display_is(g, kD, kFsrTolerance, "D", false)) return fail("frame 8: the label stayed after its time");
   if (!label.empty()) return fail("frame 8: a label was drawn after its time");
 
+  // 9. The toggle key pressed while another program is in front changes nothing; pressed with this process's window
+  //    in front, it turns the mod off (the game's TAA and FSR 1.0 run) and on again.
+  cotw::hooks::testing::set_toggle_input(fake_key_is_down, fake_our_window_in_front);
+  g_key_down = true;
+  g_our_window_in_front = false;
+  if (!frame(9, true)) return fail("frame 9: Map on the hooked context");
+  if (!taa_target_is(g, c_rgb, "C") || !display_is(g, kD, kFsrTolerance, "D", false) ||
+      read_log().find("toggle key:") != std::string::npos)
+    return fail("frame 9: the toggle key switched the mod while another program was in front");
+  g_key_down = false;
+  if (!frame(10, true)) return fail("frame 10: Map on the hooked context");
+  //    The twin cache holds a reference to a game sampler bound while the mod upscales; turning the mod off drops it.
+  ComPtr<ID3D11SamplerState> cached;
+  desc = sampler_desc(-0.3f);
+  if (FAILED(g.device->CreateSamplerState(&desc, &cached))) return fail("CreateSamplerState (-0.3)");
+  const ULONG uncached_refs = refs(cached.Get());
+  bind_and_unbind(g.ctx.Get(), cached.Get());
+  if (refs(cached.Get()) <= uncached_refs) return fail("frame 10: the twin cache holds no reference to a sampler");
+  g_key_down = true;
+  g_our_window_in_front = true;
+  if (!frame(11, true)) return fail("frame 11: Map on the hooked context");
+  if (!taa_target_is(g, kA, "A") || !display_is(g, kB, 1, "B", true) ||
+      read_log().find("toggle key: mod off") == std::string::npos)
+    return fail("frame 11: the toggle key did not turn the mod off with its window in front");
+  if (refs(cached.Get()) != uncached_refs)
+    return fail("frame 11: turning the mod off left the twin cache holding the game's sampler");
+  g_key_down = false;
+  if (!frame(12, true)) return fail("frame 12: Map on the hooked context");
+  g_key_down = true;
+  if (!frame(13, true)) return fail("frame 13: Map on the hooked context");
+  if (!taa_target_is(g, c_rgb, "C") || !display_is(g, kD, kFsrTolerance, "D", true) ||
+      read_log().find("toggle key: mod on") == std::string::npos)
+    return fail("frame 13: the toggle key did not turn the mod on again");
+  g_key_down = false;
+  cotw::hooks::testing::set_toggle_input(nullptr, nullptr);
+  bind_and_unbind(g.ctx.Get(), cached.Get());
+  if (refs(cached.Get()) <= uncached_refs) return fail("frame 13: the twin cache holds no reference to a sampler");
+
+  // 10. Each distinct failure is logged once, a repeated one not again, and the stand-down after three failed frames
+  //     names the last. Frames 14 and 15 bind no colour for EASU, frame 16 a colour of the wrong format.
+  const auto broken_frame = [&](int n, ID3D11ShaderResourceView* color) {
+    if (!taa_pass(g, n)) return false;
+    easu_pass(g, color);
+    return true;
+  };
+  if (!broken_frame(14, nullptr) || !broken_frame(15, nullptr) || !broken_frame(16, g.scene.Get()))
+    return fail("frames 14 to 16: Map on the hooked context");
+  const std::string log16 = read_log();
+  const std::string unbound = "upscaling failed: EASU's input or render target is not bound\n";
+  const std::string wrong_format = "upscaling failed: the colour view is not an R8G8B8A8 texture of render size\n";
+  const std::string stood_down = "the upscaler failed 3 frames in a row, the last at upscaling: the colour view is not "
+                                 "an R8G8B8A8 texture of render size; the game runs as without the mod\n";
+  if (count_of(log16, unbound) != 1 || count_of(log16, wrong_format) != 1 || count_of(log16, stood_down) != 1) {
+    std::fprintf(stderr, "%s", log16.c_str());
+    return fail("frames 14 to 16: the log does not hold each failure once and a stand-down naming the last");
+  }
+  if (refs(cached.Get()) != uncached_refs)
+    return fail("frames 14 to 16: the stand-down left the twin cache holding the game's sampler");
+  cotw::hooks::testing::hide_label_now();  // the stand-down's label is wider than the corner display_is leaves out
+  if (!frame(17, true)) return fail("frame 17: Map on the hooked context");
+  if (!taa_target_is(g, kA, "A") || !display_is(g, kB, 1, "B", false))
+    return fail("frame 17: after the stand-down, the game's TAA and FSR 1.0 did not run");
+
   std::printf("ok: TAA copy and FSR from frame 2, FSR label naming what drew each frame until its time is up, real "
               "TAA after a frame without EASU, frame times filed by mode, sampler twin -1.58 bound only while "
-              "upscaling, a second device does not take over\n");
+              "upscaling (also after a twin or a sampler came later), a second device does not take over, the toggle "
+              "key only with the game in front, each distinct failure logged once and named at the stand-down\n");
   return 0;
 }

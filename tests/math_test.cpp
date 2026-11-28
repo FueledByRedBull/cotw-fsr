@@ -131,6 +131,25 @@ static void test_fov() {
   check(!vertical_fov(m, 1.0f), "wrong aspect rejected");
   check(!vertical_fov(m, 0.0f), "zero aspect rejected");
 
+  // A spotting scope zooms past the 5.65 degrees of the game's rifle scopes.
+  for (double deg : {2.0, 1.0, 0.2}) {
+    for (bool transpose : {false, true}) {
+      flatten(mul(make_view(37.0 * kDeg, -12.0 * kDeg, eye), make_proj(deg * kDeg, aspect, 1.2e-3, -0.9e-3)),
+              transpose, m);
+      const auto narrow = vertical_fov(m, static_cast<float>(aspect));
+      char what[96];
+      std::snprintf(what, sizeof what, "fov %.1f deg, %s layout, %s", deg, transpose ? "transposed" : "row-major",
+                    deg < 0.5 ? "rejected" : "accepted");
+      check(deg < 0.5 ? !narrow : narrow.has_value() && std::fabs(*narrow / kDeg - deg) < 1e-3, what);
+      std::snprintf(what, sizeof what, "fov %.1f deg, %s layout: wrong aspect rejected", deg,
+                    transpose ? "transposed" : "row-major");
+      check(!vertical_fov(m, static_cast<float>(aspect * 1.03)), what);
+      std::snprintf(what, sizeof what, "fov %.1f deg, %s layout: aspect 1%% off accepted", deg,
+                    transpose ? "transposed" : "row-major");
+      check(deg < 0.5 || vertical_fov(m, static_cast<float>(aspect * 1.01)).has_value(), what);
+    }
+  }
+
   float ident[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
   check(!vertical_fov(ident, 1.0f), "identity rejected");
   float zeros[16] = {};

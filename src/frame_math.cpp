@@ -31,7 +31,7 @@ std::optional<Candidate> try_layout(const float m[16], bool by_column, float asp
   if (error > 0.02f) return std::nullopt;
   const float fov = 2.0f * std::atan(sw / sy);
   constexpr float kDeg = 3.14159265358979f / 180.0f;
-  if (!(fov > 5.0f * kDeg && fov < 150.0f * kDeg)) return std::nullopt;
+  if (!(fov > 0.5f * kDeg && fov < 150.0f * kDeg)) return std::nullopt;
   return Candidate{fov, error};
 }
 

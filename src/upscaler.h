@@ -7,6 +7,7 @@
 #include <string>
 
 #include "config.h"
+#include "timing.h"
 
 namespace cotw {
 
@@ -45,8 +46,8 @@ class Upscaler {
   bool upscale(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* color, ID3D11RenderTargetView* output,
                const UpscaleParams& p, std::string& why);
 
-  // The version AMD's loader picked, for example "FSR 4.1.2" or "FSR 3.1.5". Empty until the first upscale made
-  // the FSR context.
+  // The version AMD's loader picked: "FSR " and AMD's version number. Empty until the first upscale made the FSR
+  // context.
   const std::string& version_name() const;
 
   // FSR's GPU time, from timestamps around its work on the D3D12 queue, summed over the upscales that finished since
@@ -59,6 +60,14 @@ class Upscaler {
     unsigned span_frames;
   };
   GpuTime take_gpu_time();
+
+  // The CPU time `upscale` took, summed over the upscales since the last call: recording FSR's commands, waiting for
+  // the GPU to free a command allocator, the flush of the game's device, and the hand-over to the D3D12 queue (waits,
+  // submit, signal). Only upscales that succeeded and did not make a new FSR context.
+  CpuParts take_cpu_time();
+
+  // Whether the last call to `upscale` made the FSR context. That upscale is left out of take_cpu_time.
+  bool made_context() const;
 
   struct Impl;
 

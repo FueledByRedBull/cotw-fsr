@@ -14,6 +14,7 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <string>
 #include <vector>
@@ -62,6 +63,19 @@ constexpr int kGlobalsWatches = 4;      // VS cb0 buffers remembered, in case th
 // Changed only by tests (hooks_testing.h), so they do not depend on the clock.
 double g_timing_seconds = 10.0;  // how often the log gets a frame-time line
 double g_label_seconds = 3.0;    // how long the FSR label stays after the first upscale, the toggle key or a stand-down
+
+bool key_is_down(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+
+// GetAsyncKeyState also sees keys pressed in other programs.
+bool our_window_in_front() {
+  DWORD pid = 0;
+  const HWND window = GetForegroundWindow();
+  return window && GetWindowThreadProcessId(window, &pid) && pid == GetCurrentProcessId();
+}
+
+// Replaced by tests (hooks_testing.h), so they press the toggle key without the real keyboard.
+bool (*g_key_is_down)(int vk) = key_is_down;
+bool (*g_our_window_in_front)() = our_window_in_front;
 
 struct DeviceTable {
   void** vtbl;
@@ -146,7 +160,8 @@ std::atomic<bool> g_seen_easu_ps{false};
 std::mutex g_install_lock;
 Config g_cfg;  // written once, at the first install, before any table is patched
 // The game's immediate context. The first device installed is followed; another device takes over only when its
-// immediate context binds the TAA or EASU shader, so a throwaway device made by an overlay changes nothing.
+// immediate context binds the TAA or EASU shader, so a throwaway device made by an overlay changes nothing. The
+// pointer is only ever compared, never dereferenced, so it needs no reference.
 std::atomic<ID3D11DeviceContext*> g_immediate{nullptr};
 std::atomic<unsigned> g_generation{0};  // bumped on each switch of device; the render thread then starts over
 std::atomic<bool> g_enabled{true};      // the toggle key
@@ -195,6 +210,20 @@ struct Watch {
   float data[16] = {};
 };
 
+// What PSSetSamplers last found for a game sampler: its twin, or none. The references keep both addresses from being
+// reused for other objects while cached.
+struct TwinEntry {
+  ComPtr<ID3D11SamplerState> sampler;
+  ComPtr<ID3D11SamplerState> twin;  // null: the sampler has no twin
+};
+constexpr int kTwinBits = 6;
+constexpr int kTwinSlots = 1 << kTwinBits;
+
+struct Failure {
+  std::string step, why;
+};
+constexpr std::size_t kMaxLoggedFailures = 8;  // distinct failures logged per generation
+
 struct State {
   unsigned generation = ~0u;
   Kind bound = Kind::None;
@@ -210,6 +239,8 @@ struct State {
   bool easu_since_taa = false;  // an EASU draw came after the last TAA draw (the game's FSR is on)
   bool taa_skipped = false;
   bool upscaling = false;       // the last EASU draw was upscaled; scene samplers then get the sharper twin
+  TwinEntry twins[kTwinSlots];  // indexed by a hash of the game sampler's address
+  unsigned twin_epoch = 0;      // g_sampler_epoch when the twins were last emptied
   bool frame_viewproj_ok = false;
   float frame_cb1[12] = {};
   float frame_viewproj[16] = {};
@@ -219,13 +250,14 @@ struct State {
   LONGLONG last_taa = 0;      // a frame is the time between two TAA draws
   LONGLONG timing_start = 0;
   FrameTimes times;
+  CallCounts calls;           // hooked calls since the last timing line
   LONGLONG taa_cpu = 0;       // QPC ticks the mod spent in this frame's TAA draw
   Label label;
   LONGLONG label_until = 0;   // QPC time the label hides; 0 when hidden
   bool label_failed = false;
   std::string label_shown;  // the text drawn at the last EASU pass; empty when none was
   int failures = 0;
-  bool failure_logged = false;
+  std::vector<Failure> failures_logged;  // at most kMaxLoggedFailures
   bool frame_skip_logged = false;
   bool version_logged = false;
   bool taa_off_logged = false;
@@ -235,50 +267,82 @@ struct State {
   std::uint64_t draws = 0;
   bool shader_check_done = false;
 };
-State g_s;
+
+// Storage for an object that is built at load and never destroyed: Leaked has no destructor of its own and holds the
+// object only as raw bytes, so the object's destructor never runs, not even at process exit.
+template <typename T>
+class Leaked {
+ public:
+  Leaked() { ::new (static_cast<void*>(bytes_)) T(); }
+  Leaked(const Leaked&) = delete;
+  Leaked& operator=(const Leaked&) = delete;
+  T* operator->() { return std::launder(reinterpret_cast<T*>(bytes_)); }
+  T& operator*() { return *operator->(); }
+
+ private:
+  alignas(T) unsigned char bytes_[sizeof(T)];
+};
+
+// At process exit a destructor here would run under the loader lock, after d3d11, D3D12, the driver and AMD's DLLs
+// that the upscaler calls into are already shut down. Windows reclaims the state instead.
+Leaked<State> g_s;
+
+// Bumped after each sampler creation (and the twin it may get). PSSetSamplers then empties its twins before the next
+// lookup, since a twin may have been attached to a sampler it cached as having none.
+std::atomic<unsigned> g_sampler_epoch{0};
 
 void sync_generation() {
   const unsigned gen = g_generation.load(std::memory_order_acquire);
-  if (gen == g_s.generation) return;
-  const Kind bound = g_s.bound;
-  g_s = State{};
-  g_s.generation = gen;
-  g_s.bound = bound;
+  if (gen == g_s->generation) return;
+  const Kind bound = g_s->bound;
+  *g_s = State{};
+  g_s->generation = gen;
+  g_s->bound = bound;
   g_active.store(true);
+}
+
+// Releases the cached game samplers and twins, which would otherwise keep them (and their device) alive.
+void drop_twins() {
+  for (TwinEntry& e : g_s->twins) e = TwinEntry{};
 }
 
 void show_label() {
   LARGE_INTEGER now{}, freq{};
   QueryPerformanceCounter(&now);
   QueryPerformanceFrequency(&freq);
-  g_s.label_until = now.QuadPart + static_cast<LONGLONG>(g_label_seconds * static_cast<double>(freq.QuadPart));
+  g_s->label_until = now.QuadPart + static_cast<LONGLONG>(g_label_seconds * static_cast<double>(freq.QuadPart));
 }
 
 void stand_down(const char* why) {
   log::write("%s; the game runs as without the mod", why);
   show_label();
-  g_s.stood_down = true;
-  g_s.upscaling = false;
-  g_s.upscaler.reset();
+  g_s->stood_down = true;
+  g_s->upscaling = false;
+  drop_twins();
+  g_s->upscaler.reset();
   g_active.store(false);
 }
 
 bool count_failure(const char* step, const std::string& why) {
-  if (!g_s.failure_logged) {
-    g_s.failure_logged = true;
+  std::vector<Failure>& logged = g_s->failures_logged;
+  const bool seen = std::any_of(logged.begin(), logged.end(),
+                                [&](const Failure& f) { return f.step == step && f.why == why; });
+  if (!seen && logged.size() < kMaxLoggedFailures) {
+    logged.push_back({step, why});
     log::write("%s failed: %s", step, why.c_str());
   }
-  if (++g_s.failures >= kMaxFailures) {
-    char reason[64];
-    std::snprintf(reason, sizeof reason, "the upscaler failed %d frames in a row", kMaxFailures);
+  if (++g_s->failures >= kMaxFailures) {
+    char reason[512];
+    std::snprintf(reason, sizeof reason, "the upscaler failed %d frames in a row, the last at %s: %s", kMaxFailures,
+                  step, why.c_str());
     stand_down(reason);
   }
   return false;
 }
 
 bool skip_frame(const char* why) {
-  if (!g_s.frame_skip_logged) {
-    g_s.frame_skip_logged = true;
+  if (!g_s->frame_skip_logged) {
+    g_s->frame_skip_logged = true;
     log::write("a frame drawn without the upscaler: %s", why);
   }
   return false;
@@ -293,11 +357,11 @@ UINT byte_width(ID3D11Buffer* b) {
 // The ViewProj of the buffer bound now, if its last write was seen. An unseen buffer is watched from now on.
 const float* bound_viewproj(ID3D11Buffer* bound) {
   if (!bound) return nullptr;
-  for (const Watch& w : g_s.globals)
+  for (const Watch& w : g_s->globals)
     if (w.buffer.Get() == bound) return w.valid ? w.data : nullptr;
   if (byte_width(bound) < kViewProjOffset + kViewProjBytes) return nullptr;
-  Watch& w = g_s.globals[g_s.globals_next];
-  g_s.globals_next = (g_s.globals_next + 1) % kGlobalsWatches;
+  Watch& w = g_s->globals[g_s->globals_next];
+  g_s->globals_next = (g_s->globals_next + 1) % kGlobalsWatches;
   w = Watch{};
   w.buffer = bound;
   return nullptr;
@@ -312,15 +376,18 @@ ComPtr<ID3D11Texture2D> texture_of(ID3D11View* view) {
 }
 
 void poll_toggle() {
-  const bool down = g_cfg.toggle_key != 0 && (GetAsyncKeyState(g_cfg.toggle_key) & 0x8000) != 0;
-  if (down && !g_s.key_down) {
+  const bool down = g_cfg.toggle_key != 0 && g_key_is_down(g_cfg.toggle_key);
+  if (down && !g_s->key_down && g_our_window_in_front()) {
     const bool on = !g_enabled.load();
     g_enabled.store(on);
-    if (on) g_s.force_reset = true;
+    if (on)
+      g_s->force_reset = true;
+    else
+      drop_twins();
     log::write("toggle key: mod %s", on ? "on" : "off (the game's own FSR 1.0)");
     show_label();
   }
-  g_s.key_down = down;
+  g_s->key_down = down;
 }
 
 // Called at each TAA draw, before anything changes: the frame that just ended is filed under what drew it.
@@ -329,76 +396,80 @@ void note_frame(bool easu_followed) {
   QueryPerformanceCounter(&now);
   QueryPerformanceFrequency(&freq);
   const double ms_per_tick = 1000.0 / static_cast<double>(freq.QuadPart);
-  if (!g_s.last_taa) {
-    g_s.last_taa = g_s.timing_start = now.QuadPart;
+  if (!g_s->last_taa) {
+    g_s->last_taa = g_s->timing_start = now.QuadPart;
+    g_s->calls = {};
     return;
   }
-  const FrameMode mode = !easu_followed ? FrameMode::Native : g_s.upscaling ? FrameMode::Mod : FrameMode::GameFsr;
-  g_s.times.add_frame(mode, static_cast<double>(now.QuadPart - g_s.last_taa) * ms_per_tick);
-  g_s.last_taa = now.QuadPart;
-  const double seconds = static_cast<double>(now.QuadPart - g_s.timing_start) * ms_per_tick / 1000.0;
+  const FrameMode mode = !easu_followed ? FrameMode::Native : g_s->upscaling ? FrameMode::Mod : FrameMode::GameFsr;
+  g_s->times.add_frame(mode, static_cast<double>(now.QuadPart - g_s->last_taa) * ms_per_tick);
+  g_s->last_taa = now.QuadPart;
+  const double seconds = static_cast<double>(now.QuadPart - g_s->timing_start) * ms_per_tick / 1000.0;
   if (seconds < g_timing_seconds) return;
   std::string name;
-  if (g_s.upscaler) {
-    const Upscaler::GpuTime gpu = g_s.upscaler->take_gpu_time();
-    g_s.times.add_fsr_gpu(gpu.ms, gpu.frames);
-    g_s.times.add_handover(gpu.span_ms, gpu.span_frames);
-    name = g_s.upscaler->version_name();
+  if (g_s->upscaler) {
+    const Upscaler::GpuTime gpu = g_s->upscaler->take_gpu_time();
+    g_s->times.add_fsr_gpu(gpu.ms, gpu.frames);
+    g_s->times.add_handover(gpu.span_ms, gpu.span_frames);
+    g_s->times.add_mod_cpu_parts(g_s->upscaler->take_cpu_time());
+    name = g_s->upscaler->version_name();
   }
-  if (!g_s.times.empty()) log::write("%s", g_s.times.describe(seconds, name).c_str());
-  g_s.times = FrameTimes{};
-  g_s.timing_start = now.QuadPart;
+  g_s->times.add_calls(g_s->calls);
+  if (!g_s->times.empty()) log::write("%s", g_s->times.describe(seconds, name).c_str());
+  g_s->times = FrameTimes{};
+  g_s->calls = {};
+  g_s->timing_start = now.QuadPart;
 }
 
 bool taa_draw(ID3D11DeviceContext* ctx) {
   sync_generation();
-  note_frame(g_s.easu_since_taa);
-  const bool had_taa = g_s.ever_taa_draw;
-  g_s.ever_taa_draw = true;
-  const bool easu_follows = g_s.easu_since_taa;
-  g_s.easu_since_taa = false;
-  g_s.taa_skipped = false;
+  note_frame(g_s->easu_since_taa);
+  const bool had_taa = g_s->ever_taa_draw;
+  g_s->ever_taa_draw = true;
+  const bool easu_follows = g_s->easu_since_taa;
+  g_s->easu_since_taa = false;
+  g_s->taa_skipped = false;
 
   // The camera is in the vertex-shader Globals, still bound to VS cb0 from the pass before TAA; the pixel-shader
   // Globals at PS cb0 hold no ViewProj (checked in the captures with tools/recon/renderdoc/fov.py).
   ComPtr<ID3D11Buffer> cbs[2];
   ctx->VSGetConstantBuffers(0, 1, cbs[0].GetAddressOf());
   ctx->PSGetConstantBuffers(1, 1, cbs[1].GetAddressOf());
-  const bool cb1_ok = g_s.cb1.valid && cbs[1] && g_s.cb1.buffer.Get() == cbs[1].Get();
-  g_s.cb1.valid = false;
+  const bool cb1_ok = g_s->cb1.valid && cbs[1] && g_s->cb1.buffer.Get() == cbs[1].Get();
+  g_s->cb1.valid = false;
   const float* viewproj = bound_viewproj(cbs[0].Get());
-  g_s.frame_viewproj_ok = viewproj != nullptr;
-  if (cb1_ok) std::memcpy(g_s.frame_cb1, g_s.cb1.data, sizeof g_s.frame_cb1);
-  if (viewproj) std::memcpy(g_s.frame_viewproj, viewproj, sizeof g_s.frame_viewproj);
+  g_s->frame_viewproj_ok = viewproj != nullptr;
+  if (cb1_ok) std::memcpy(g_s->frame_cb1, g_s->cb1.data, sizeof g_s->frame_cb1);
+  if (viewproj) std::memcpy(g_s->frame_viewproj, viewproj, sizeof g_s->frame_viewproj);
 
-  if (g_s.stood_down) return false;
+  if (g_s->stood_down) return false;
   poll_toggle();
   if (!g_enabled.load()) {
-    g_s.upscaling = false;
+    g_s->upscaling = false;
     return false;
   }
   // The frame keeps its TAA unless an EASU pass is there to be replaced: the first frame, or the game's FSR set to
   // off. The history starts over once upscaling resumes.
   if (!easu_follows) {
-    g_s.upscaling = false;
-    g_s.force_reset = true;
-    if (had_taa && !g_s.fsr_off_logged) {
-      g_s.fsr_off_logged = true;
+    g_s->upscaling = false;
+    g_s->force_reset = true;
+    if (had_taa && !g_s->fsr_off_logged) {
+      g_s->fsr_off_logged = true;
       log::write("no FSR 1.0 pass after TAA: pick an FSR level in the game's menu for the mod to replace");
     }
     return false;
   }
 
-  if (!g_s.upscaler) {
+  if (!g_s->upscaler) {
     ComPtr<ID3D11Device> device;
     ctx->GetDevice(&device);
     std::string why;
-    g_s.upscaler = Upscaler::create(device.Get(), g_cfg, why);
-    if (!g_s.upscaler) {
+    g_s->upscaler = Upscaler::create(device.Get(), g_cfg, why);
+    if (!g_s->upscaler) {
       stand_down(("the upscaler cannot run: " + why).c_str());
       return false;
     }
-    g_s.force_reset = true;
+    g_s->force_reset = true;
   }
   if (!cb1_ok) return skip_frame("the TAA constants were not written while the TAA shader was bound");
 
@@ -421,24 +492,24 @@ bool taa_draw(ID3D11DeviceContext* ctx) {
     return skip_frame("the TAA input and output differ in size or format");
 
   std::string why;
-  if (!g_s.upscaler->capture_scene(ctx, depth.Get(), velocity.Get(), dd.Width, dd.Height, why))
+  if (!g_s->upscaler->capture_scene(ctx, depth.Get(), velocity.Get(), dd.Width, dd.Height, why))
     return count_failure("capturing depth and motion", why);
   ctx->CopyResource(dst.Get(), src.Get());
-  g_s.render_w = dd.Width;
-  g_s.render_h = dd.Height;
-  g_s.taa_skipped = true;
+  g_s->render_w = dd.Width;
+  g_s->render_h = dd.Height;
+  g_s->taa_skipped = true;
   return true;
 }
 
 bool easu_draw(ID3D11DeviceContext* ctx) {
   sync_generation();
-  g_s.easu_since_taa = true;
-  const bool taa_skipped = g_s.taa_skipped;
-  g_s.taa_skipped = false;
-  g_s.upscaling = false;
+  g_s->easu_since_taa = true;
+  const bool taa_skipped = g_s->taa_skipped;
+  g_s->taa_skipped = false;
+  g_s->upscaling = false;
   if (!taa_skipped) {
-    if (g_enabled.load() && !g_s.stood_down && !g_s.ever_taa_draw && !g_s.taa_off_logged) {
-      g_s.taa_off_logged = true;
+    if (g_enabled.load() && !g_s->stood_down && !g_s->ever_taa_draw && !g_s->taa_off_logged) {
+      g_s->taa_off_logged = true;
       log::write("TAA is not on: set anti-aliasing to TAA in the game's menu");
     }
     return false;
@@ -454,10 +525,10 @@ bool easu_draw(ID3D11DeviceContext* ctx) {
   D3D11_TEXTURE2D_DESC od{};
   out->GetDesc(&od);
 
-  const float* cb = g_s.frame_cb1;
+  const float* cb = g_s->frame_cb1;
   UpscaleParams p{};
-  p.render_width = g_s.render_w;
-  p.render_height = g_s.render_h;
+  p.render_width = g_s->render_w;
+  p.render_height = g_s->render_h;
   p.display_width = od.Width;
   p.display_height = od.Height;
   const math::Float2 jitter = math::fsr_jitter(cb[0], cb[1], g_cfg.flip_jitter_y);
@@ -469,44 +540,44 @@ bool easu_draw(ID3D11DeviceContext* ctx) {
   } else {
     p.near_m = 0.01f;
     p.far_m = 40000.0f;
-    if (!g_s.depth_fallback_logged) {
-      g_s.depth_fallback_logged = true;
+    if (!g_s->depth_fallback_logged) {
+      g_s->depth_fallback_logged = true;
       log::write("the TAA constants hold no depth range (%g, %g); using 0.01 to 40000 m", cb[2], cb[3]);
     }
   }
   const float aspect = static_cast<float>(p.render_width) / static_cast<float>(p.render_height);
-  const auto fov = g_s.frame_viewproj_ok ? math::vertical_fov(g_s.frame_viewproj, aspect) : std::nullopt;
+  const auto fov = g_s->frame_viewproj_ok ? math::vertical_fov(g_s->frame_viewproj, aspect) : std::nullopt;
   p.fov_y_rad = fov ? *fov : 1.04719755f;  // 60 degrees
-  if (!fov && !g_s.fov_fallback_logged) {
-    g_s.fov_fallback_logged = true;
+  if (!fov && !g_s->fov_fallback_logged) {
+    g_s->fov_fallback_logged = true;
     log::write("no field of view in the game's constants; using 60 degrees");
   }
 
   LARGE_INTEGER now{}, freq{};
   QueryPerformanceCounter(&now);
   QueryPerformanceFrequency(&freq);
-  const float ms = g_s.last_upscale ? static_cast<float>(static_cast<double>(now.QuadPart - g_s.last_upscale) *
+  const float ms = g_s->last_upscale ? static_cast<float>(static_cast<double>(now.QuadPart - g_s->last_upscale) *
                                                          1000.0 / static_cast<double>(freq.QuadPart))
                                     : 1000.0f / 60.0f;
   p.frame_ms = std::clamp(ms, 1.0f, 100.0f);
-  p.reset = cb[4] != 0.0f || g_s.force_reset || p.render_width != g_s.last_render_w ||
-            p.render_height != g_s.last_render_h || p.display_width != g_s.last_display_w ||
-            p.display_height != g_s.last_display_h;
+  p.reset = cb[4] != 0.0f || g_s->force_reset || p.render_width != g_s->last_render_w ||
+            p.render_height != g_s->last_render_h || p.display_width != g_s->last_display_w ||
+            p.display_height != g_s->last_display_h;
 
   std::string why;
-  if (!g_s.upscaler->upscale(ctx, color.Get(), rtv.Get(), p, why)) return count_failure("upscaling", why);
-  g_s.upscaling = true;
-  g_s.last_upscale = now.QuadPart;
-  g_s.last_render_w = p.render_width;
-  g_s.last_render_h = p.render_height;
-  g_s.last_display_w = p.display_width;
-  g_s.last_display_h = p.display_height;
-  g_s.force_reset = false;
-  g_s.failures = 0;
-  if (!g_s.version_logged) {
-    g_s.version_logged = true;
+  if (!g_s->upscaler->upscale(ctx, color.Get(), rtv.Get(), p, why)) return count_failure("upscaling", why);
+  g_s->upscaling = true;
+  g_s->last_upscale = now.QuadPart;
+  g_s->last_render_w = p.render_width;
+  g_s->last_render_h = p.render_height;
+  g_s->last_display_w = p.display_width;
+  g_s->last_display_h = p.display_height;
+  g_s->force_reset = false;
+  g_s->failures = 0;
+  if (!g_s->version_logged) {
+    g_s->version_logged = true;
     show_label();
-    log::write("%s upscales %ux%u to %ux%u", g_s.upscaler->version_name().c_str(), p.render_width, p.render_height,
+    log::write("%s upscales %ux%u to %ux%u", g_s->upscaler->version_name().c_str(), p.render_width, p.render_height,
                p.display_width, p.display_height);
   }
   return true;
@@ -514,18 +585,18 @@ bool easu_draw(ID3D11DeviceContext* ctx) {
 
 // Names what drew this frame's EASU pass: the mod (`upscaled`, so the upscaler exists and has its name) or the game.
 std::string label_text(bool upscaled) {
-  if (g_s.stood_down) return "FSR 1.0 (game) - mod stopped, see cotw-fsr.log";
+  if (g_s->stood_down) return "FSR 1.0 (game) - mod stopped, see cotw-fsr.log";
   if (!upscaled) return "FSR 1.0 (game)";
-  return g_s.upscaler->version_name();
+  return g_s->upscaler->version_name();
 }
 
 // After the EASU pass, whether the mod or the game drew it, while the label is due. A failure only turns the label off.
 void draw_label(ID3D11DeviceContext* ctx, bool upscaled) {
-  if (!g_s.label_until || g_s.label_failed) return;
+  if (!g_s->label_until || g_s->label_failed) return;
   LARGE_INTEGER now{};
   QueryPerformanceCounter(&now);
-  if (now.QuadPart >= g_s.label_until) {
-    g_s.label_until = 0;
+  if (now.QuadPart >= g_s->label_until) {
+    g_s->label_until = 0;
     return;
   }
   ComPtr<ID3D11RenderTargetView> rtv;
@@ -535,13 +606,13 @@ void draw_label(ID3D11DeviceContext* ctx, bool upscaled) {
   std::string why = "the FSR 1.0 pass has no 2D render target";
   bool ok = false;
   try {
-    if (target) ok = g_s.label.draw(ctx, target.Get(), text, why);
+    if (target) ok = g_s->label.draw(ctx, target.Get(), text, why);
   } catch (const std::exception& e) {
     why = e.what();
   }
-  if (ok) g_s.label_shown = text;
+  if (ok) g_s->label_shown = text;
   if (!ok) {
-    g_s.label_failed = true;
+    g_s->label_failed = true;
     log::write("the on-screen FSR label is off: %s", why.c_str());
   }
 }
@@ -558,7 +629,7 @@ bool guarded(F&& step, ID3D11DeviceContext* ctx) {
 }
 
 void check_shaders_found() {
-  g_s.shader_check_done = true;
+  g_s->shader_check_done = true;
   const bool taa = g_seen_taa_ps.load(), easu = g_seen_easu_ps.load();
   if (taa && easu) return;
   log::write("the game has not created its %s shader after %llu draws: a game update may have changed the shaders "
@@ -609,27 +680,41 @@ HRESULT STDMETHODCALLTYPE create_sampler_state(ID3D11Device* d, const D3D11_SAMP
   if (SUCCEEDED(hr) && desc && out && *out && desc->MipLODBias < 0.0f && g_cfg.mip_bias_offset != 0.0f &&
       g_active.load())
     attach_sharper_twin(d, original, *desc, *out);
+  if (SUCCEEDED(hr)) g_sampler_epoch.fetch_add(1, std::memory_order_release);
   return hr;
+}
+
+// What PSSetSamplers binds for the game's `sampler` while the mod upscales: its twin, or the sampler itself. Only a
+// miss asks the sampler's private data. An evicted twin stays alive through its sampler's private data, so a twin
+// already picked in the same call is still there when it is bound.
+ID3D11SamplerState* sharper(ID3D11SamplerState* sampler) {
+  const auto key = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(sampler));
+  TwinEntry& e = g_s->twins[key * 0x9E3779B97F4A7C15ull >> (64 - kTwinBits)];
+  if (e.sampler.Get() != sampler) {
+    IUnknown* twin = nullptr;
+    UINT size = sizeof twin;
+    if (FAILED(sampler->GetPrivateData(testing::kSharperSampler, &size, &twin))) twin = nullptr;
+    e.twin.Attach(static_cast<ID3D11SamplerState*>(twin));  // stored from an ID3D11SamplerState*, with a reference
+    e.sampler = sampler;
+  }
+  return e.twin ? e.twin.Get() : sampler;
 }
 
 void STDMETHODCALLTYPE ps_set_samplers(ID3D11DeviceContext* c, UINT start, UINT count,
                                        ID3D11SamplerState* const* samplers) {
   const PSSetSamplersFn original = context_table(c).ps_set_samplers;
-  if (c != g_immediate.load(std::memory_order_relaxed) || !g_s.upscaling || !samplers ||
-      count > D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT)
+  if (c != g_immediate.load(std::memory_order_relaxed)) return original(c, start, count, samplers);
+  ++g_s->calls.samplers;
+  if (!g_s->upscaling || !samplers || count > D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT)
     return original(c, start, count, samplers);
-  ID3D11SamplerState* bound[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT];
-  IUnknown* twins[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT] = {};
-  for (UINT i = 0; i < count; ++i) {
-    bound[i] = samplers[i];
-    UINT size = sizeof(IUnknown*);
-    if (samplers[i] && SUCCEEDED(samplers[i]->GetPrivateData(testing::kSharperSampler, &size, &twins[i])) &&
-        twins[i])
-      bound[i] = static_cast<ID3D11SamplerState*>(twins[i]);  // stored from an ID3D11SamplerState*
+  const unsigned epoch = g_sampler_epoch.load(std::memory_order_acquire);
+  if (epoch != g_s->twin_epoch) {
+    drop_twins();
+    g_s->twin_epoch = epoch;
   }
+  ID3D11SamplerState* bound[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT];
+  for (UINT i = 0; i < count; ++i) bound[i] = samplers[i] ? sharper(samplers[i]) : nullptr;
   original(c, start, count, bound);
-  for (UINT i = 0; i < count; ++i)
-    if (twins[i]) twins[i]->Release();
 }
 
 void follow(ID3D11DeviceContext* c) {
@@ -642,30 +727,33 @@ void follow(ID3D11DeviceContext* c) {
 
 void STDMETHODCALLTYPE draw(ID3D11DeviceContext* c, UINT vertices, UINT first) {
   if (c == g_immediate.load(std::memory_order_relaxed)) {
-    if (!g_s.shader_check_done && ++g_s.draws >= kShaderCheckDraws) check_shaders_found();
+    ++g_s->calls.draws;
+    if (!g_s->shader_check_done && ++g_s->draws >= kShaderCheckDraws) check_shaders_found();
     LARGE_INTEGER t0{}, t1{};
-    if (g_s.bound == Kind::Taa) {
+    if (g_s->bound == Kind::Taa) {
       QueryPerformanceCounter(&t0);
       if (guarded(taa_draw, c)) {
         QueryPerformanceCounter(&t1);
-        g_s.taa_cpu = t1.QuadPart - t0.QuadPart;
+        g_s->taa_cpu = t1.QuadPart - t0.QuadPart;
         return;
       }
     }
-    if (g_s.bound == Kind::Easu) {
-      g_s.label_shown.clear();
+    if (g_s->bound == Kind::Easu) {
+      g_s->label_shown.clear();
       QueryPerformanceCounter(&t0);
       const bool upscaled = guarded(easu_draw, c);
       if (upscaled) {
         QueryPerformanceCounter(&t1);
         LARGE_INTEGER freq{};
         QueryPerformanceFrequency(&freq);
-        g_s.times.add_mod_cpu(static_cast<double>(t1.QuadPart - t0.QuadPart + g_s.taa_cpu) * 1000.0 /
-                              static_cast<double>(freq.QuadPart));
+        // The upscale that made FSR's context is left out, as the upscaler leaves it out of the parts.
+        if (!g_s->upscaler->made_context())
+          g_s->times.add_mod_cpu(static_cast<double>(t1.QuadPart - t0.QuadPart + g_s->taa_cpu) * 1000.0 /
+                                static_cast<double>(freq.QuadPart));
       } else {
         context_table(c).draw(c, vertices, first);
       }
-      g_s.taa_cpu = 0;
+      g_s->taa_cpu = 0;
       draw_label(c, upscaled);
       return;
     }
@@ -694,11 +782,12 @@ void keep_draw_hooked(ID3D11DeviceContext* c) {
 void STDMETHODCALLTYPE ps_set_shader(ID3D11DeviceContext* c, ID3D11PixelShader* ps,
                                      ID3D11ClassInstance* const* instances, UINT count) {
   if (c == g_immediate.load(std::memory_order_relaxed)) {
-    g_s.bound = kind_of(ps);
+    ++g_s->calls.shaders;
+    g_s->bound = kind_of(ps);
     keep_draw_hooked(c);
   } else if (const Kind kind = kind_of(ps); kind != Kind::None && c->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
     follow(c);
-    g_s.bound = kind;
+    g_s->bound = kind;
     keep_draw_hooked(c);
   }
   context_table(c).ps_set_shader(c, ps, instances, count);
@@ -707,21 +796,23 @@ void STDMETHODCALLTYPE ps_set_shader(ID3D11DeviceContext* c, ID3D11PixelShader* 
 HRESULT STDMETHODCALLTYPE map(ID3D11DeviceContext* c, ID3D11Resource* res, UINT sub, D3D11_MAP type, UINT flags,
                               D3D11_MAPPED_SUBRESOURCE* mapped) {
   const HRESULT hr = context_table(c).map(c, res, sub, type, flags, mapped);
+  if (c != g_immediate.load(std::memory_order_relaxed)) return hr;
+  ++g_s->calls.maps;
   const bool writes = type == D3D11_MAP_WRITE_DISCARD || type == D3D11_MAP_WRITE;
-  if (c == g_immediate.load(std::memory_order_relaxed) && res && SUCCEEDED(hr) && writes && mapped) {
-    if (g_s.bound == Kind::Taa) {
+  if (res && SUCCEEDED(hr) && writes && mapped) {
+    if (g_s->bound == Kind::Taa) {
       D3D11_RESOURCE_DIMENSION dim{};
       res->GetType(&dim);
       if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) {
         auto* buffer = static_cast<ID3D11Buffer*>(res);
         if (byte_width(buffer) >= kCb1Bytes) {
-          if (g_s.cb1.buffer.Get() != buffer) g_s.cb1.buffer = buffer;
-          g_s.cb1.mapped = mapped->pData;
-          g_s.cb1.valid = false;
+          if (g_s->cb1.buffer.Get() != buffer) g_s->cb1.buffer = buffer;
+          g_s->cb1.mapped = mapped->pData;
+          g_s->cb1.valid = false;
         }
       }
     }
-    for (Watch& w : g_s.globals)
+    for (Watch& w : g_s->globals)
       if (res == w.buffer.Get()) w.mapped = mapped->pData;
   }
   return hr;
@@ -730,14 +821,14 @@ HRESULT STDMETHODCALLTYPE map(ID3D11DeviceContext* c, ID3D11Resource* res, UINT 
 void STDMETHODCALLTYPE unmap(ID3D11DeviceContext* c, ID3D11Resource* res, UINT sub) {
   if (c == g_immediate.load(std::memory_order_relaxed) && res) {
     // Mapped constant memory is uncached, so only these copies read it back.
-    if (res == g_s.cb1.buffer.Get() && g_s.cb1.mapped) {
-      if (g_s.bound == Kind::Taa) {
-        std::memcpy(g_s.cb1.data, g_s.cb1.mapped, kCb1Bytes);
-        g_s.cb1.valid = true;
+    if (res == g_s->cb1.buffer.Get() && g_s->cb1.mapped) {
+      if (g_s->bound == Kind::Taa) {
+        std::memcpy(g_s->cb1.data, g_s->cb1.mapped, kCb1Bytes);
+        g_s->cb1.valid = true;
       }
-      g_s.cb1.mapped = nullptr;
+      g_s->cb1.mapped = nullptr;
     }
-    for (Watch& w : g_s.globals) {
+    for (Watch& w : g_s->globals) {
       if (res != w.buffer.Get() || !w.mapped) continue;
       std::memcpy(w.data, static_cast<const std::uint8_t*>(w.mapped) + kViewProjOffset, kViewProjBytes);
       w.valid = true;
@@ -834,12 +925,17 @@ void register_shader(ID3D11PixelShader* ps, bool taa) { remember_kind(ps, taa ? 
 void set_label_seconds(double seconds) { g_label_seconds = seconds; }
 
 void hide_label_now() {
-  if (g_s.label_until) g_s.label_until = 1;
+  if (g_s->label_until) g_s->label_until = 1;
 }
 
-const std::string& shown_label() { return g_s.label_shown; }
+const std::string& shown_label() { return g_s->label_shown; }
 
 void set_timing_seconds(double seconds) { g_timing_seconds = seconds; }
+
+void set_toggle_input(bool (*key_down)(int vk), bool (*in_front)()) {
+  g_key_is_down = key_down ? key_down : key_is_down;
+  g_our_window_in_front = in_front ? in_front : our_window_in_front;
+}
 
 }  // namespace testing
 
