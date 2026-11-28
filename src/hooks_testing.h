@@ -23,6 +23,10 @@ const std::string& shown_label();
 // How often the log gets a frame-time line (10 s in the mod). 0: at the next TAA draw.
 void set_timing_seconds(double seconds);
 
+// Replaces the toggle key's state (GetAsyncKeyState in the mod) and the check that a window of this process is in
+// front (GetForegroundWindow), so a test presses the key without the real keyboard. Null puts the real one back.
+void set_toggle_input(bool (*key_down)(int vk), bool (*in_front)());
+
 // A sampler the game creates with a negative mip bias carries, under this private-data GUID, a twin with the mod's
 // extra bias. PSSetSamplers binds the twin instead while the mod upscales.
 // {6F1C2A8E-3B4D-4E5F-9A0B-7C8D9E0F1A2B}

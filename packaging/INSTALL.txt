@@ -11,12 +11,17 @@ INSTALL
    (Ultra Quality, Quality, Balanced or Performance). The mod uses the game's own resolution for that level.
 3. Play. A label in the top-right corner shows for 3 seconds which FSR is running, for example "FSR 3.1.6".
    Press F10 to switch the mod off and on and compare with the game's own FSR 1.0; the label shows again each time.
+   The key works only while the game is the window in front.
    On a keyboard without an F-key row (60%), F10 is usually Fn + 0. Or set toggle_key to another key (see below).
 
 CHECK IT RAN
 The mod writes cotw-fsr.log in the game folder. A working run has a line like:
      FSR 4.1.2 upscales 1715x964 to 2560x1440
 If the mod cannot run, the game plays as if the mod were not there, and the log says why.
+The log also names your graphics card and driver, and says how much video memory FSR and the mod's own textures use.
+Every 10 seconds it gives a frame-time line. In it, "waiting for the GPU" is time the game spent waiting for your
+graphics card. It counts in "mod CPU" but is shown on its own, as it is not work the mod does. The project's README
+explains the whole line.
 
 IF THE PICTURE WOBBLES OR SHIMMERS WHEN YOU STAND STILL
 Open cotw-fsr.ini, set flip_jitter_y = true, save, and restart the game.

@@ -1,6 +1,6 @@
-// The game's d3d11.dll: it exports only the three entry points listed in d3d11.def (D3D11CreateDevice,
-// D3D11CreateDeviceAndSwapChain, D3D11On12CreateDevice), each forwarding to the system's d3d11.dll. The first two
-// also hand the device the game creates to the upscaler hooks.
+// The game's d3d11.dll: it exports everything the system's d3d11.dll exports (d3d11.def) and forwards each call
+// there. D3D11CreateDevice and D3D11CreateDeviceAndSwapChain also hand the device the game creates to the upscaler
+// hooks; the other exports are thunks in proxy_thunks.asm.
 #include <windows.h>
 
 #include <d3d11.h>
@@ -39,9 +39,33 @@ Fn real(const char* name) {
   return fn;
 }
 
+// The target of a thunk whose export this Windows' d3d11.dll lacks. The caller cleans the stack on x64, so ignoring
+// the arguments is safe whatever the signature.
+HRESULT WINAPI not_implemented() { return E_NOTIMPL; }
+
+// A caller may leave out the context and fetch it from the device later; the hooks need it now.
+void install_hooks(ID3D11Device* device, ID3D11DeviceContext* context) {
+  if (context) {
+    cotw::hooks::install(device, context);
+    return;
+  }
+  device->GetImmediateContext(&context);
+  cotw::hooks::install(device, context);
+  if (context) context->Release();
+}
+
 }  // namespace
 
 extern "C" {
+
+// Called by a thunk in proxy_thunks.asm on its first call, from any thread. The thunk caches the answer, so the log
+// names a missing export once, or once by each thread whose first call races another's.
+void* cotw_resolve_thunk(const char* name) {
+  HMODULE m = real_d3d11();
+  if (void* fn = m ? reinterpret_cast<void*>(GetProcAddress(m, name)) : nullptr) return fn;
+  cotw::log::write("d3d11.dll on this system has no %s; calls to it return E_NOTIMPL", name);
+  return reinterpret_cast<void*>(&not_implemented);
+}
 
 HRESULT WINAPI D3D11CreateDevice(IDXGIAdapter* adapter, D3D_DRIVER_TYPE driver_type, HMODULE software, UINT flags,
                                  const D3D_FEATURE_LEVEL* levels, UINT level_count, UINT sdk_version,
@@ -51,7 +75,7 @@ HRESULT WINAPI D3D11CreateDevice(IDXGIAdapter* adapter, D3D_DRIVER_TYPE driver_t
   HRESULT hr = fn(adapter, driver_type, software, flags, levels, level_count, sdk_version, device, level, context);
   cotw::log::write("D3D11CreateDevice driver %d flags 0x%x -> 0x%08lx, feature level 0x%x", driver_type, flags,
                    static_cast<unsigned long>(hr), level ? *level : 0);
-  if (SUCCEEDED(hr) && device && context && *device && *context) cotw::hooks::install(*device, *context);
+  if (SUCCEEDED(hr) && device && *device) install_hooks(*device, context ? *context : nullptr);
   return hr;
 }
 
@@ -66,20 +90,8 @@ HRESULT WINAPI D3D11CreateDeviceAndSwapChain(IDXGIAdapter* adapter, D3D_DRIVER_T
                   device, level, context);
   cotw::log::write("D3D11CreateDeviceAndSwapChain driver %d flags 0x%x -> 0x%08lx", driver_type, flags,
                    static_cast<unsigned long>(hr));
-  if (SUCCEEDED(hr) && device && context && *device && *context) cotw::hooks::install(*device, *context);
+  if (SUCCEEDED(hr) && device && *device) install_hooks(*device, context ? *context : nullptr);
   return hr;
-}
-
-using RealD3D11On12CreateDevice = HRESULT(WINAPI*)(IUnknown*, UINT, const D3D_FEATURE_LEVEL*, UINT, IUnknown* const*,
-                                                   UINT, UINT, ID3D11Device**, ID3D11DeviceContext**,
-                                                   D3D_FEATURE_LEVEL*);
-
-HRESULT WINAPI D3D11On12CreateDevice(IUnknown* device12, UINT flags, const D3D_FEATURE_LEVEL* levels,
-                                     UINT level_count, IUnknown* const* queues, UINT queue_count, UINT node_mask,
-                                     ID3D11Device** device, ID3D11DeviceContext** context, D3D_FEATURE_LEVEL* level) {
-  static auto fn = real<RealD3D11On12CreateDevice>("D3D11On12CreateDevice");
-  if (!fn) return E_FAIL;
-  return fn(device12, flags, levels, level_count, queues, queue_count, node_mask, device, context, level);
 }
 
 }  // extern "C"

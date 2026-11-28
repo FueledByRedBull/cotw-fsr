@@ -1,6 +1,6 @@
 # The game's renderer, as traced
 
-Static reading of `theHunterCotW_F.exe` build 3366163 (versions.518791.txt) and `Shaders_F.shader_bundle`. Addresses belong to this build only. Still to confirm in a RenderDoc capture: see the list at the end.
+Static reading of `theHunterCotW_F.exe` build 3366163 (versions.518791.txt) and `Shaders_F.shader_bundle`. Addresses belong to this build only. The sections before "Confirmed in RenderDoc captures" are from static reading; that section is what captures and play showed.
 
 ## Device and shaders
 
@@ -116,7 +116,7 @@ Six captures, 2026-11-26, same build, 2560x1440 output, TAA on, FSR Quality (int
 - **RCAS** writes straight into the swap chain's back buffer (the resource `Present` shows), not postfx+0x548. The HUD then draws over it, with its own 2560x1440 depth buffer.
 - **Per-object velocity.** The previous-pose skinned shaders (`characterskinvelocity*`, including the fur and morph variants) run in three of the six captures: the player's hands, and a fur and morph variant while looking through binoculars. Foliage and bark velocity shaders run in all of them.
 
-Still open, for the in-game test: the sign of the Y jitter as FSR wants it. The game adds the jitter to NDC on both axes (static reading), which suggests FSR's jitter = (cb.x / 2, -cb.y / 2). A wrong sign shows as a wobbling still image, so the ini can flip it (`flip_jitter_y`).
+- **Sign of the Y jitter.** The game adds the jitter to NDC on both axes (static reading), and AMD's documentation converts FSR's pixel jitter to NDC with Y negated. So FSR's jitter is (cb.x / 2, -cb.y / 2): `fsr_jitter` in `src/frame_math.cpp` negates Y by default. In play this gave a steady picture on both test cards (an RX 7800 XT and a GTX 1650 Ti laptop). A wrong sign shows as a wobbling still image, so `flip_jitter_y` in the ini stays as a switch.
 
 - **Camera (vertical field of view).** It is not in the TAA constants and not in the pixel-shader Globals at PS cb0. The vertex-shader Globals are still bound to VS cb0 at the TAA draw, left there by the pass before it; bytes 464..527 (float4 rows 29..32) hold ViewProj, laid out by columns. Read that way it gives 90.0° in the normal view and 5.65°, 9.9°, 15.9° and 39.9° through scopes and binoculars, with the aspect check at 1.0000 in all six captures. `tools/recon/renderdoc/fov.py` prints it.
 - **cb1 is shared.** The buffer bound as TAA cb1 is a per-draw buffer that other passes map too. The game maps it for TAA after `PSSetShader` binds the resolve shader, so the mod copies it at `Unmap` only while that shader is bound.

@@ -1,5 +1,54 @@
 LIBRARY d3d11
+; The system d3d11.dll's exports and ordinals (Windows 11 build 26300). The cotw_thunk_ ones are in proxy_thunks.asm.
 EXPORTS
-  D3D11CreateDevice
-  D3D11CreateDeviceAndSwapChain
-  D3D11On12CreateDevice
+  D3D11CreateDeviceForD3D12 = cotw_thunk_D3D11CreateDeviceForD3D12 @1
+  D3DKMTCloseAdapter = cotw_thunk_D3DKMTCloseAdapter @2
+  D3DKMTDestroyAllocation = cotw_thunk_D3DKMTDestroyAllocation @3
+  D3DKMTDestroyContext = cotw_thunk_D3DKMTDestroyContext @4
+  D3DKMTDestroyDevice = cotw_thunk_D3DKMTDestroyDevice @5
+  D3DKMTDestroySynchronizationObject = cotw_thunk_D3DKMTDestroySynchronizationObject @6
+  D3DKMTPresent = cotw_thunk_D3DKMTPresent @7
+  D3DKMTQueryAdapterInfo = cotw_thunk_D3DKMTQueryAdapterInfo @8
+  D3DKMTSetDisplayPrivateDriverFormat = cotw_thunk_D3DKMTSetDisplayPrivateDriverFormat @9
+  D3DKMTSignalSynchronizationObject = cotw_thunk_D3DKMTSignalSynchronizationObject @10
+  D3DKMTUnlock = cotw_thunk_D3DKMTUnlock @11
+  D3DKMTWaitForSynchronizationObject = cotw_thunk_D3DKMTWaitForSynchronizationObject @12
+  EnableFeatureLevelUpgrade = cotw_thunk_EnableFeatureLevelUpgrade @13
+  OpenAdapter10 = cotw_thunk_OpenAdapter10 @14
+  OpenAdapter10_2 = cotw_thunk_OpenAdapter10_2 @15
+  CreateDirect3D11DeviceFromDXGIDevice = cotw_thunk_CreateDirect3D11DeviceFromDXGIDevice @16
+  CreateDirect3D11SurfaceFromDXGISurface = cotw_thunk_CreateDirect3D11SurfaceFromDXGISurface @17
+  D3D11CoreCreateDevice = cotw_thunk_D3D11CoreCreateDevice @18
+  D3D11CoreCreateLayeredDevice = cotw_thunk_D3D11CoreCreateLayeredDevice @19
+  D3D11CoreGetLayeredDeviceSize = cotw_thunk_D3D11CoreGetLayeredDeviceSize @20
+  D3D11CoreRegisterLayers = cotw_thunk_D3D11CoreRegisterLayers @21
+  D3D11CreateDevice @22
+  D3D11CreateDeviceAndSwapChain @23
+  D3D11On12CreateDevice = cotw_thunk_D3D11On12CreateDevice @24
+  D3DKMTCreateAllocation = cotw_thunk_D3DKMTCreateAllocation @25
+  D3DKMTCreateContext = cotw_thunk_D3DKMTCreateContext @26
+  D3DKMTCreateDevice = cotw_thunk_D3DKMTCreateDevice @27
+  D3DKMTCreateSynchronizationObject = cotw_thunk_D3DKMTCreateSynchronizationObject @28
+  D3DKMTEscape = cotw_thunk_D3DKMTEscape @29
+  D3DKMTGetContextSchedulingPriority = cotw_thunk_D3DKMTGetContextSchedulingPriority @30
+  D3DKMTGetDeviceState = cotw_thunk_D3DKMTGetDeviceState @31
+  D3DKMTGetDisplayModeList = cotw_thunk_D3DKMTGetDisplayModeList @32
+  D3DKMTGetMultisampleMethodList = cotw_thunk_D3DKMTGetMultisampleMethodList @33
+  D3DKMTGetRuntimeData = cotw_thunk_D3DKMTGetRuntimeData @34
+  D3DKMTGetSharedPrimaryHandle = cotw_thunk_D3DKMTGetSharedPrimaryHandle @35
+  D3DKMTLock = cotw_thunk_D3DKMTLock @36
+  D3DKMTOpenAdapterFromHdc = cotw_thunk_D3DKMTOpenAdapterFromHdc @37
+  D3DKMTOpenResource = cotw_thunk_D3DKMTOpenResource @38
+  D3DKMTQueryAllocationResidency = cotw_thunk_D3DKMTQueryAllocationResidency @39
+  D3DKMTQueryResourceInfo = cotw_thunk_D3DKMTQueryResourceInfo @40
+  D3DKMTRender = cotw_thunk_D3DKMTRender @41
+  D3DKMTSetAllocationPriority = cotw_thunk_D3DKMTSetAllocationPriority @42
+  D3DKMTSetContextSchedulingPriority = cotw_thunk_D3DKMTSetContextSchedulingPriority @43
+  D3DKMTSetDisplayMode = cotw_thunk_D3DKMTSetDisplayMode @44
+  D3DKMTSetGammaRamp = cotw_thunk_D3DKMTSetGammaRamp @45
+  D3DKMTSetVidPnSourceOwner = cotw_thunk_D3DKMTSetVidPnSourceOwner @46
+  D3DKMTWaitForVerticalBlankEvent = cotw_thunk_D3DKMTWaitForVerticalBlankEvent @47
+  D3DPerformance_BeginEvent = cotw_thunk_D3DPerformance_BeginEvent @48
+  D3DPerformance_EndEvent = cotw_thunk_D3DPerformance_EndEvent @49
+  D3DPerformance_GetStatus = cotw_thunk_D3DPerformance_GetStatus @50
+  D3DPerformance_SetMarker = cotw_thunk_D3DPerformance_SetMarker @51
